@@ -1,0 +1,690 @@
+import 'dotenv/config';
+import express from 'express';
+import fs from 'node:fs';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import multer from 'multer';
+import { WebSocketServer, type WebSocket } from 'ws';
+import { bedrockManager } from './server/bedrockManager.ts';
+import {
+  readAllowlist,
+  readPermissions,
+  readServerProperties,
+  writeAllowlist,
+  writePermissions,
+  writeServerProperties,
+} from './server/configManager.ts';
+import {
+  createFolder,
+  createFolderZipBuffer,
+  deleteEntry,
+  extractArchiveInDir,
+  installUploadedPack,
+  listDirectory,
+  listInstalledPacks,
+  readTextFile,
+  renameEntry,
+  togglePackEnabled,
+  writeTextFile,
+} from './server/fileManager.ts';
+import {
+  CACHE_ROOT,
+  claimAdminPassword,
+  ensureDataDirectories,
+  getAuthStatus,
+  loginAdmin,
+  requireAdminAuth,
+  resolveSafePath,
+  resolveServerDir,
+  verifySessionToken,
+} from './server/security.ts';
+import type { ConsoleLine, ServerSummary } from './server/types.ts';
+
+ensureDataDirectories();
+
+const PORT = Number(process.env.PORT) || 3000;
+const app = express();
+app.set('trust proxy', 1);
+app.use(express.json({ limit: '4mb' }));
+
+// Configure Multer for temporary file uploads inside confined cache folder
+const UPLOAD_TMP_DIR = path.join(CACHE_ROOT, 'uploads');
+fs.mkdirSync(UPLOAD_TMP_DIR, { recursive: true });
+const upload = multer({
+  dest: UPLOAD_TMP_DIR,
+  limits: {
+    fileSize: 60 * 1024 * 1024, // 60 MB max upload per file
+    files: 10,
+  },
+});
+
+function getClientIp(req: express.Request): string {
+  const fwd = req.headers['x-forwarded-for'];
+  if (typeof fwd === 'string' && fwd.length > 0) {
+    return fwd.split(',')[0].trim();
+  }
+  return req.socket.remoteAddress || 'unknown';
+}
+
+function sendError(res: express.Response, err: unknown, status = 400): void {
+  const message = err instanceof Error ? err.message : 'Đã xảy ra lỗi không xác định.';
+  res.status(status).json({ error: message });
+}
+
+// --- Public Health & Auth Routes ---
+
+app.get('/api/health', (_req, res) => {
+  res.json({ ok: true, uptimeSec: Math.floor(process.uptime()) });
+});
+
+app.get('/api/auth/status', (_req, res) => {
+  res.json(getAuthStatus());
+});
+
+app.post('/api/auth/claim', (req, res) => {
+  try {
+    const password = typeof req.body?.password === 'string' ? req.body.password : '';
+    const token = claimAdminPassword(password);
+    res.json({ token });
+  } catch (err) {
+    sendError(res, err, 400);
+  }
+});
+
+app.post('/api/auth/login', (req, res) => {
+  try {
+    const password = typeof req.body?.password === 'string' ? req.body.password : '';
+    const token = loginAdmin(password, getClientIp(req));
+    res.json({ token });
+  } catch (err) {
+    sendError(res, err, 401);
+  }
+});
+
+// --- Protected API Routes ---
+
+const api = express.Router();
+api.use(requireAdminAuth);
+
+// System & Mojang releases info
+api.get('/system', async (_req, res) => {
+  try {
+    const releases = await bedrockManager.fetchLatestReleases().catch(() => null);
+    const totalMemMb = Math.round(os.totalmem() / (1024 * 1024));
+    const freeMemMb = Math.round(os.freemem() / (1024 * 1024));
+    res.json({
+      platform: `${os.platform()} ${os.arch()}`,
+      nodeVersion: process.version,
+      cpuCount: os.cpus().length,
+      totalMemMb,
+      usedMemMb: totalMemMb - freeMemMb,
+      playitConfigured: Boolean(process.env.PLAYIT_SECRET_KEY?.trim()),
+      releases,
+    });
+  } catch (err) {
+    sendError(res, err, 500);
+  }
+});
+
+// GitHub Actions workflow template read
+api.get('/workflows/bedrock', (_req, res) => {
+  try {
+    const wfPath = path.resolve(process.cwd(), '.github/workflows/bedrock-server.yml');
+    const content = fs.existsSync(wfPath) ? fs.readFileSync(wfPath, 'utf8') : '';
+    res.json({ path: '.github/workflows/bedrock-server.yml', content });
+  } catch (err) {
+    sendError(res, err, 500);
+  }
+});
+
+// Servers CRUD & lifecycle
+api.get('/servers', (_req, res) => {
+  res.json({ servers: bedrockManager.listServers() });
+});
+
+api.post('/servers', async (req, res) => {
+  try {
+    const body = req.body ?? {};
+    const summary = await bedrockManager.createServer({
+      id: String(body.id || ''),
+      name: String(body.name || ''),
+      channel: body.channel === 'preview' ? 'preview' : 'release',
+      gamemode: ['survival', 'creative', 'adventure'].includes(body.gamemode)
+        ? body.gamemode
+        : 'survival',
+      difficulty: ['peaceful', 'easy', 'normal', 'hard'].includes(body.difficulty)
+        ? body.difficulty
+        : 'normal',
+      maxPlayers: Number(body.maxPlayers) || 10,
+      allowCheats: Boolean(body.allowCheats),
+      levelSeed: typeof body.levelSeed === 'string' ? body.levelSeed : '',
+      port: body.port ? Number(body.port) : undefined,
+    });
+    res.status(201).json({ server: summary });
+  } catch (err) {
+    sendError(res, err, 400);
+  }
+});
+
+api.get('/servers/:id', (req, res) => {
+  try {
+    res.json({
+      server: bedrockManager.getServerSummary(req.params.id),
+      logs: bedrockManager.getConsoleLogs(req.params.id),
+    });
+  } catch (err) {
+    sendError(res, err, 404);
+  }
+});
+
+api.delete('/servers/:id', async (req, res) => {
+  try {
+    await bedrockManager.deleteServer(req.params.id);
+    res.json({ deleted: true });
+  } catch (err) {
+    sendError(res, err, 400);
+  }
+});
+
+api.post('/servers/:id/start', (req, res) => {
+  try {
+    res.json({ server: bedrockManager.startServer(req.params.id) });
+  } catch (err) {
+    sendError(res, err, 400);
+  }
+});
+
+api.post('/servers/:id/stop', (req, res) => {
+  try {
+    res.json({ server: bedrockManager.stopServer(req.params.id) });
+  } catch (err) {
+    sendError(res, err, 400);
+  }
+});
+
+api.post('/servers/:id/kill', (req, res) => {
+  try {
+    res.json({ server: bedrockManager.killServer(req.params.id) });
+  } catch (err) {
+    sendError(res, err, 400);
+  }
+});
+
+api.post('/servers/:id/restart', async (req, res) => {
+  try {
+    res.json({ server: await bedrockManager.restartServer(req.params.id) });
+  } catch (err) {
+    sendError(res, err, 400);
+  }
+});
+
+api.post('/servers/:id/update', async (req, res) => {
+  try {
+    res.json({ server: await bedrockManager.reinstallOrUpdateServer(req.params.id) });
+  } catch (err) {
+    sendError(res, err, 400);
+  }
+});
+
+api.post('/servers/:id/command', (req, res) => {
+  try {
+    const command = typeof req.body?.command === 'string' ? req.body.command : '';
+    bedrockManager.sendCommand(req.params.id, command);
+    res.json({ ok: true });
+  } catch (err) {
+    sendError(res, err, 400);
+  }
+});
+
+api.put('/servers/:id/connection', (req, res) => {
+  try {
+    const publicHost = typeof req.body?.publicHost === 'string' ? req.body.publicHost : '';
+    const rawPort = req.body?.publicPort;
+    const publicPort =
+      rawPort === null || rawPort === undefined || rawPort === ''
+        ? null
+        : Number(rawPort);
+    const server = bedrockManager.updateConnectionAddress(
+      req.params.id,
+      publicHost,
+      publicPort
+    );
+    res.json({ server });
+  } catch (err) {
+    sendError(res, err, 400);
+  }
+});
+
+// Properties, Allowlist & Permissions
+api.get('/servers/:id/properties', (req, res) => {
+  try {
+    const dir = resolveServerDir(req.params.id);
+    res.json({ properties: readServerProperties(dir) });
+  } catch (err) {
+    sendError(res, err, 400);
+  }
+});
+
+api.put('/servers/:id/properties', (req, res) => {
+  try {
+    const dir = resolveServerDir(req.params.id);
+    const updates = req.body?.properties;
+    if (!updates || typeof updates !== 'object' || Array.isArray(updates)) {
+      throw new Error('Dữ liệu cấu hình không hợp lệ.');
+    }
+    const updated = writeServerProperties(dir, updates as Record<string, string>);
+    res.json({ properties: updated, server: bedrockManager.getServerSummary(req.params.id) });
+  } catch (err) {
+    sendError(res, err, 400);
+  }
+});
+
+api.get('/servers/:id/players', (req, res) => {
+  try {
+    const dir = resolveServerDir(req.params.id);
+    const summary = bedrockManager.getServerSummary(req.params.id);
+    res.json({
+      onlinePlayers: summary.onlinePlayers,
+      allowlist: readAllowlist(dir),
+      permissions: readPermissions(dir),
+    });
+  } catch (err) {
+    sendError(res, err, 400);
+  }
+});
+
+api.put('/servers/:id/allowlist', (req, res) => {
+  try {
+    const dir = resolveServerDir(req.params.id);
+    const entries = Array.isArray(req.body?.entries) ? req.body.entries : [];
+    const saved = writeAllowlist(dir, entries);
+    // Reload live if server is running
+    try {
+      bedrockManager.sendCommand(req.params.id, 'allowlist reload');
+    } catch {
+      // server stopped, changes will apply on start
+    }
+    res.json({ allowlist: saved });
+  } catch (err) {
+    sendError(res, err, 400);
+  }
+});
+
+api.put('/servers/:id/permissions', (req, res) => {
+  try {
+    const dir = resolveServerDir(req.params.id);
+    const entries = Array.isArray(req.body?.entries) ? req.body.entries : [];
+    const saved = writePermissions(dir, entries);
+    try {
+      bedrockManager.sendCommand(req.params.id, 'permission reload');
+    } catch {
+      // server stopped
+    }
+    res.json({ permissions: saved });
+  } catch (err) {
+    sendError(res, err, 400);
+  }
+});
+
+// File Manager Routes
+api.get('/servers/:id/files', (req, res) => {
+  try {
+    const dir = resolveServerDir(req.params.id);
+    const relPath = typeof req.query.path === 'string' ? req.query.path : '';
+    res.json({ path: relPath, entries: listDirectory(dir, relPath) });
+  } catch (err) {
+    sendError(res, err, 400);
+  }
+});
+
+api.get('/servers/:id/files/content', (req, res) => {
+  try {
+    const dir = resolveServerDir(req.params.id);
+    const relPath = typeof req.query.path === 'string' ? req.query.path : '';
+    res.json(readTextFile(dir, relPath));
+  } catch (err) {
+    sendError(res, err, 400);
+  }
+});
+
+api.put('/servers/:id/files/content', (req, res) => {
+  try {
+    const dir = resolveServerDir(req.params.id);
+    const relPath = typeof req.body?.path === 'string' ? req.body.path : '';
+    const content = typeof req.body?.content === 'string' ? req.body.content : '';
+    writeTextFile(dir, relPath, content);
+    res.json({ saved: true });
+  } catch (err) {
+    sendError(res, err, 400);
+  }
+});
+
+api.post('/servers/:id/files/mkdir', (req, res) => {
+  try {
+    const dir = resolveServerDir(req.params.id);
+    const relPath = typeof req.body?.path === 'string' ? req.body.path : '';
+    createFolder(dir, relPath);
+    res.json({ created: true });
+  } catch (err) {
+    sendError(res, err, 400);
+  }
+});
+
+api.post('/servers/:id/files/rename', (req, res) => {
+  try {
+    const dir = resolveServerDir(req.params.id);
+    const fromPath = typeof req.body?.from === 'string' ? req.body.from : '';
+    const toPath = typeof req.body?.to === 'string' ? req.body.to : '';
+    renameEntry(dir, fromPath, toPath);
+    res.json({ renamed: true });
+  } catch (err) {
+    sendError(res, err, 400);
+  }
+});
+
+api.delete('/servers/:id/files', (req, res) => {
+  try {
+    const dir = resolveServerDir(req.params.id);
+    const relPath = typeof req.query.path === 'string' ? req.query.path : '';
+    deleteEntry(dir, relPath);
+    res.json({ deleted: true });
+  } catch (err) {
+    sendError(res, err, 400);
+  }
+});
+
+api.post('/servers/:id/files/extract', (req, res) => {
+  try {
+    const dir = resolveServerDir(req.params.id);
+    const relPath = typeof req.body?.path === 'string' ? req.body.path : '';
+    const result = extractArchiveInDir(dir, relPath);
+    res.json(result);
+  } catch (err) {
+    sendError(res, err, 400);
+  }
+});
+
+api.post('/servers/:id/files/upload', upload.array('files', 10), (req, res) => {
+  const uploadedFiles = (req.files as Express.Multer.File[]) || [];
+  try {
+    const dir = resolveServerDir(req.params.id);
+    const targetRelDir = typeof req.body?.path === 'string' ? req.body.path : '';
+    const destDir = resolveSafePath(dir, targetRelDir);
+    fs.mkdirSync(destDir, { recursive: true });
+
+    const savedNames: string[] = [];
+    for (const file of uploadedFiles) {
+      const safeName = path.basename(file.originalname).replace(/[\\/\0]/g, '_');
+      if (!safeName) continue;
+      const finalPath = resolveSafePath(destDir, safeName);
+      fs.renameSync(file.path, finalPath);
+      savedNames.push(safeName);
+    }
+    res.json({ uploaded: savedNames });
+  } catch (err) {
+    for (const f of uploadedFiles) {
+      fs.rmSync(f.path, { force: true });
+    }
+    sendError(res, err, 400);
+  }
+});
+
+api.get('/servers/:id/files/download', (req, res) => {
+  try {
+    const dir = resolveServerDir(req.params.id);
+    const relPath = typeof req.query.path === 'string' ? req.query.path : '';
+    const full = resolveSafePath(dir, relPath);
+    if (!fs.existsSync(full)) {
+      res.status(404).json({ error: 'Không tìm thấy tệp hoặc thư mục.' });
+      return;
+    }
+    if (fs.statSync(full).isDirectory()) {
+      const buf = createFolderZipBuffer(dir, relPath);
+      const name = `${path.basename(full) || req.params.id}.zip`;
+      res.setHeader('Content-Type', 'application/zip');
+      res.setHeader('Content-Disposition', `attachment; filename="${name.replace(/"/g, '')}"`);
+      res.send(buf);
+      return;
+    }
+    res.download(full);
+  } catch (err) {
+    sendError(res, err, 400);
+  }
+});
+
+// Addon / Pack routes
+api.get('/servers/:id/packs', (req, res) => {
+  try {
+    const dir = resolveServerDir(req.params.id);
+    res.json({ packs: listInstalledPacks(dir) });
+  } catch (err) {
+    sendError(res, err, 400);
+  }
+});
+
+api.post('/servers/:id/packs/upload', upload.single('pack'), (req, res) => {
+  const file = req.file;
+  if (!file) {
+    res.status(400).json({ error: 'Chưa chọn tệp .mcpack hoặc .mcaddon.' });
+    return;
+  }
+  try {
+    const dir = resolveServerDir(req.params.id);
+    const result = installUploadedPack(dir, file.path, file.originalname);
+    res.json({ installed: result.installed, packs: listInstalledPacks(dir) });
+  } catch (err) {
+    sendError(res, err, 400);
+  } finally {
+    fs.rmSync(file.path, { force: true });
+  }
+});
+
+api.post('/servers/:id/packs/toggle', (req, res) => {
+  try {
+    const dir = resolveServerDir(req.params.id);
+    const uuid = String(req.body?.uuid || '');
+    const type = req.body?.type === 'resource' ? 'resource' : 'behavior';
+    const version = Array.isArray(req.body?.version)
+      ? ([
+          Number(req.body.version[0]) || 1,
+          Number(req.body.version[1]) || 0,
+          Number(req.body.version[2]) || 0,
+        ] as [number, number, number])
+      : ([1, 0, 0] as [number, number, number]);
+    const enabled = Boolean(req.body?.enabled);
+    res.json({ packs: togglePackEnabled(dir, uuid, type, version, enabled) });
+  } catch (err) {
+    sendError(res, err, 400);
+  }
+});
+
+// Backup routes
+api.get('/servers/:id/backups', (req, res) => {
+  try {
+    res.json({ backups: bedrockManager.listBackups(req.params.id) });
+  } catch (err) {
+    sendError(res, err, 400);
+  }
+});
+
+api.post('/servers/:id/backups', (req, res) => {
+  try {
+    const label = typeof req.body?.label === 'string' ? req.body.label : '';
+    const backup = bedrockManager.createBackup(req.params.id, label);
+    res.status(201).json({ backup, backups: bedrockManager.listBackups(req.params.id) });
+  } catch (err) {
+    sendError(res, err, 400);
+  }
+});
+
+api.get('/servers/:id/backups/:filename/download', (req, res) => {
+  try {
+    const full = bedrockManager.resolveBackupPath(req.params.id, req.params.filename);
+    res.download(full);
+  } catch (err) {
+    sendError(res, err, 404);
+  }
+});
+
+api.post('/servers/:id/backups/:filename/restore', async (req, res) => {
+  try {
+    await bedrockManager.restoreBackup(req.params.id, req.params.filename);
+    res.json({ restored: true });
+  } catch (err) {
+    sendError(res, err, 400);
+  }
+});
+
+api.delete('/servers/:id/backups/:filename', (req, res) => {
+  try {
+    bedrockManager.deleteBackup(req.params.id, req.params.filename);
+    res.json({ deleted: true });
+  } catch (err) {
+    sendError(res, err, 400);
+  }
+});
+
+// Scheduled tasks routes
+api.put('/servers/:id/tasks', (req, res) => {
+  try {
+    const tasks = Array.isArray(req.body?.tasks) ? req.body.tasks : [];
+    const saved = bedrockManager.saveTasks(req.params.id, tasks);
+    res.json({ tasks: saved });
+  } catch (err) {
+    sendError(res, err, 400);
+  }
+});
+
+app.use('/api', api);
+
+// --- HTTP + WebSocket Server ---
+
+const httpServer = http.createServer(app);
+const wss = new WebSocketServer({ noServer: true });
+
+interface WsClientMeta {
+  ws: WebSocket;
+  serverId: string | null;
+}
+const wsClients = new Set<WsClientMeta>();
+
+httpServer.on('upgrade', (request, socket, head) => {
+  try {
+    const url = new URL(request.url || '/', `http://${request.headers.host || 'localhost'}`);
+    if (url.pathname !== '/ws') {
+      socket.destroy();
+      return;
+    }
+    const token = url.searchParams.get('token');
+    if (!verifySessionToken(token)) {
+      socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
+      socket.destroy();
+      return;
+    }
+    const serverId = url.searchParams.get('serverId');
+    wss.handleUpgrade(request, socket, head, (ws) => {
+      const client: WsClientMeta = { ws, serverId };
+      wsClients.add(client);
+
+      ws.on('message', (raw) => {
+        try {
+          const msg = JSON.parse(raw.toString('utf8')) as {
+            type?: string;
+            serverId?: string;
+            command?: string;
+          };
+          if (msg.type === 'subscribe' && typeof msg.serverId === 'string') {
+            client.serverId = msg.serverId;
+            const summary = bedrockManager.getServerSummary(msg.serverId);
+            const logs = bedrockManager.getConsoleLogs(msg.serverId);
+            ws.send(JSON.stringify({ type: 'init', server: summary, logs }));
+          } else if (
+            msg.type === 'command' &&
+            typeof msg.serverId === 'string' &&
+            typeof msg.command === 'string'
+          ) {
+            bedrockManager.sendCommand(msg.serverId, msg.command);
+          }
+        } catch (err) {
+          ws.send(
+            JSON.stringify({
+              type: 'error',
+              message: err instanceof Error ? err.message : 'Lỗi xử lý lệnh WebSocket.',
+            })
+          );
+        }
+      });
+
+      ws.on('close', () => {
+        wsClients.delete(client);
+      });
+
+      // Send initial snapshot if subscribed immediately
+      if (serverId) {
+        try {
+          const summary = bedrockManager.getServerSummary(serverId);
+          const logs = bedrockManager.getConsoleLogs(serverId);
+          ws.send(JSON.stringify({ type: 'init', server: summary, logs }));
+        } catch {
+          // ignore unknown server
+        }
+      }
+    });
+  } catch {
+    socket.destroy();
+  }
+});
+
+bedrockManager.on('console', (payload: { serverId: string; line: ConsoleLine }) => {
+  const frame = JSON.stringify({ type: 'console', ...payload });
+  for (const client of wsClients) {
+    if (client.ws.readyState === 1 && client.serverId === payload.serverId) {
+      client.ws.send(frame);
+    }
+  }
+});
+
+bedrockManager.on('state', (summary: ServerSummary) => {
+  const frame = JSON.stringify({ type: 'state', server: summary });
+  for (const client of wsClients) {
+    if (client.ws.readyState === 1) {
+      client.ws.send(frame);
+    }
+  }
+});
+
+// --- Vite Dev Middleware / Production Static Serving ---
+
+async function startServer(): Promise<void> {
+  if (process.env.NODE_ENV !== 'production') {
+    const { createServer: createViteServer } = await import('vite');
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distDir = path.resolve(process.cwd(), 'dist');
+    app.use(express.static(distDir));
+    app.get('*', (_req, res) => {
+      res.sendFile(path.join(distDir, 'index.html'));
+    });
+  }
+
+  httpServer.listen(PORT, '0.0.0.0', () => {
+    console.log(`BedrockForge đang chạy tại http://0.0.0.0:${PORT}`);
+  });
+}
+
+process.on('SIGINT', () => {
+  bedrockManager.shutdownAll();
+  process.exit(0);
+});
+
+process.on('SIGTERM', () => {
+  bedrockManager.shutdownAll();
+  process.exit(0);
+});
+
+void startServer();

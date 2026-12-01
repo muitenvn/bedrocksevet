@@ -1,0 +1,199 @@
+{
+  "entities": {
+    "ServerCloudProfile": {
+      "title": "ServerCloudProfile",
+      "description": "Cloud-saved Minecraft Bedrock server configuration preset owned by a signed-in user.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the owner."
+        },
+        "serverId": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 32,
+          "pattern": "^[a-z0-9][a-z0-9-_]{1,31}$",
+          "description": "Server folder identifier."
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "description": "Display name of the Minecraft Bedrock server."
+        },
+        "channel": {
+          "type": "string",
+          "enum": ["release", "preview"],
+          "description": "Mojang Bedrock Dedicated Server release channel."
+        },
+        "gamemode": {
+          "type": "string",
+          "enum": ["survival", "creative", "adventure"],
+          "description": "Default server gamemode."
+        },
+        "difficulty": {
+          "type": "string",
+          "enum": ["peaceful", "easy", "normal", "hard"],
+          "description": "World difficulty level."
+        },
+        "maxPlayers": {
+          "type": "integer",
+          "description": "Maximum simultaneous players (1-100)."
+        },
+        "allowCheats": {
+          "type": "boolean",
+          "description": "Whether cheats and commands are enabled."
+        },
+        "levelSeed": {
+          "type": "string",
+          "maxLength": 64,
+          "description": "Optional world generation seed."
+        },
+        "port": {
+          "type": "integer",
+          "description": "Bedrock UDP port (1024-65530)."
+        },
+        "notes": {
+          "type": "string",
+          "maxLength": 500,
+          "description": "Optional user notes or Playit.gg tunnel address reminder."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the cloud profile was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the cloud profile was last updated."
+        }
+      },
+      "required": [
+        "ownerId",
+        "serverId",
+        "name",
+        "channel",
+        "gamemode",
+        "difficulty",
+        "maxPlayers",
+        "allowCheats",
+        "levelSeed",
+        "port",
+        "notes",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "CommandMacro": {
+      "title": "CommandMacro",
+      "description": "Reusable multi-step Bedrock console command macro saved by a user.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the owner."
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "description": "Display name of the command macro."
+        },
+        "category": {
+          "type": "string",
+          "enum": ["world", "items", "players", "admin"],
+          "description": "Macro category."
+        },
+        "description": {
+          "type": "string",
+          "maxLength": 240,
+          "description": "Short explanation of what the macro does."
+        },
+        "commands": {
+          "type": "array",
+          "description": "List of 1 to 20 Bedrock console commands."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when updated."
+        }
+      },
+      "required": [
+        "ownerId",
+        "name",
+        "category",
+        "description",
+        "commands",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "ActivityLog": {
+      "title": "ActivityLog",
+      "description": "Owner-scoped cloud audit entry for Bedrock server actions.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the owner."
+        },
+        "serverId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 32,
+          "pattern": "^[a-z0-9][a-z0-9-_]{0,31}$",
+          "description": "Associated server ID."
+        },
+        "action": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 48,
+          "description": "Short action identifier."
+        },
+        "summary": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 240,
+          "description": "Human-readable description of the action."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of the event."
+        }
+      },
+      "required": ["ownerId", "serverId", "action", "summary", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/serverConfigs/{configId}": {
+      "schema": { "$ref": "#/entities/ServerCloudProfile" },
+      "description": "Stores user-owned Minecraft Bedrock server presets for cloud sync and 1-click restoration."
+    },
+    "/commandMacros/{macroId}": {
+      "schema": { "$ref": "#/entities/CommandMacro" },
+      "description": "Stores user-owned reusable Bedrock console command sequences."
+    },
+    "/activityLogs/{logId}": {
+      "schema": { "$ref": "#/entities/ActivityLog" },
+      "description": "Stores immutable user-owned server activity audit records."
+    }
+  }
+}

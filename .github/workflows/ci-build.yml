@@ -1,0 +1,30 @@
+name: Kiểm tra Build Web Panel
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+    branches: [ main, master ]
+
+jobs:
+  build-and-typecheck:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Tải mã nguồn
+        uses: actions/checkout@v4
+
+      - name: Cài đặt Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Cài đặt thư viện
+        run: npm ci
+
+      - name: Kiểm tra kiểu TypeScript
+        run: npm run lint
+
+      - name: Build ứng dụng web
+        run: npm run build

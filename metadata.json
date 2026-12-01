@@ -1,0 +1,6 @@
+{
+  "name": "BedrockForge",
+  "description": "Bảng điều khiển tạo và quản lý máy chủ Minecraft Bedrock trực tiếp trên web, hỗ trợ quản lý file, lệnh console, sao lưu thế giới và chạy qua GitHub Actions.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

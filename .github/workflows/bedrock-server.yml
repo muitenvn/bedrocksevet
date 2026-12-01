@@ -1,0 +1,211 @@
+# Workflow chạy máy chủ Minecraft Bedrock Dedicated Server (BDS) trên GitHub Actions
+# LƯU Ý QUAN TRỌNG:
+# 1. Mỗi lượt chạy GitHub Actions giới hạn tối đa 6 giờ (nên chọn tối đa 5 giờ để kịp lưu thế giới).
+# 2. Để người chơi kết nối vào cổng UDP 19132 từ bên ngoài, hãy thêm secret PLAYIT_SECRET_KEY (từ playit.gg)
+#    trong mục Settings -> Secrets and variables -> Actions của kho GitHub.
+# 3. CẢNH BÁO ĐIỀU KHOẢN: Không nên lạm dụng GitHub Actions miễn phí để treo máy chủ game 24/7 liên tục,
+#    vì có thể vi phạm điều khoản sử dụng (ToS) của GitHub. Chỉ dùng để thử nghiệm hoặc chơi ngắn hạn.
+
+name: Chạy Server Minecraft Bedrock
+
+on:
+  workflow_dispatch:
+    inputs:
+      server_name:
+        description: 'Tên máy chủ hiển thị trong Minecraft'
+        required: true
+        default: 'BedrockForge GitHub Server'
+        type: string
+      channel:
+        description: 'Kênh phiên bản Minecraft Bedrock'
+        required: true
+        default: 'release'
+        type: choice
+        options:
+          - release
+          - preview
+      gamemode:
+        description: 'Chế độ chơi mặc định'
+        required: true
+        default: 'survival'
+        type: choice
+        options:
+          - survival
+          - creative
+          - adventure
+      difficulty:
+        description: 'Độ khó'
+        required: true
+        default: 'normal'
+        type: choice
+        options:
+          - peaceful
+          - easy
+          - normal
+          - hard
+      max_players:
+        description: 'Số người chơi tối đa'
+        required: true
+        default: '10'
+        type: string
+      allow_cheats:
+        description: 'Bật lệnh cheat (/gamemode, /tp, /give...)'
+        required: true
+        default: false
+        type: boolean
+      level_seed:
+        description: 'Seed thế giới (để trống nếu muốn ngẫu nhiên)'
+        required: false
+        default: ''
+        type: string
+      run_minutes:
+        description: 'Thời gian chạy tối đa (phút, khuyến nghị 30 - 300 phút)'
+        required: true
+        default: '120'
+        type: string
+      save_world_artifact:
+        description: 'Tự động lưu bản sao lưu thế giới vào GitHub Artifact sau khi tắt'
+        required: true
+        default: true
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  run-bedrock-server:
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+
+    steps:
+      - name: Tải mã nguồn kho chứa
+        uses: actions/checkout@v4
+
+      - name: Cài đặt thư viện hệ thống cần thiết
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y curl unzip jq libcurl4 openssl
+
+      - name: Khôi phục thế giới từ nhánh lưu trữ (nếu có)
+        continue-on-error: true
+        run: |
+          mkdir -p bds_runtime
+          if git ls-remote --exit-code --heads origin bedrock-world-data >/dev/null 2>&1; then
+            git fetch origin bedrock-world-data --depth=1
+            git archive origin/bedrock-world-data | tar -x -C bds_runtime
+            echo "Đã khôi phục dữ liệu thế giới từ nhánh bedrock-world-data."
+          else
+            echo "Chưa có nhánh bedrock-world-data, sẽ tạo thế giới mới."
+          fi
+
+      - name: Tải Minecraft Bedrock Dedicated Server chính chủ từ Mojang
+        env:
+          CHANNEL: ${{ inputs.channel }}
+        run: |
+          mkdir -p bds_runtime
+          DOWNLOAD_TYPE="serverBedrockLinux"
+          if [ "$CHANNEL" = "preview" ]; then
+            DOWNLOAD_TYPE="serverBedrockPreviewLinux"
+          fi
+
+          BDS_URL=$(curl -fsSL -A "BedrockForge-Actions/1.0" \
+            "https://net-secondary.web.minecraft-services.net/api/v1.0/download/links" \
+            | jq -r --arg t "$DOWNLOAD_TYPE" '.result.links[] | select(.downloadType == $t) | .downloadUrl')
+
+          if [ -z "$BDS_URL" ] || [ "$BDS_URL" = "null" ]; then
+            echo "Không tìm thấy đường dẫn tải Bedrock Server từ Mojang."
+            exit 1
+          fi
+
+          echo "Đang tải từ: $BDS_URL"
+          curl -fSL -A "Mozilla/5.0" "$BDS_URL" -o bedrock-server.zip
+          unzip -o bedrock-server.zip -d bds_runtime \
+            -x "server.properties" "allowlist.json" "permissions.json" || true
+          if [ ! -f bds_runtime/server.properties ]; then
+            unzip -o bedrock-server.zip "server.properties" "allowlist.json" "permissions.json" -d bds_runtime || true
+          fi
+          chmod +x bds_runtime/bedrock_server
+          rm -f bedrock-server.zip
+
+      - name: Cập nhật cấu hình server.properties
+        env:
+          SERVER_NAME: ${{ inputs.server_name }}
+          GAMEMODE: ${{ inputs.gamemode }}
+          DIFFICULTY: ${{ inputs.difficulty }}
+          MAX_PLAYERS: ${{ inputs.max_players }}
+          ALLOW_CHEATS: ${{ inputs.allow_cheats }}
+          LEVEL_SEED: ${{ inputs.level_seed }}
+        run: |
+          PROP_FILE="bds_runtime/server.properties"
+          set_prop() {
+            local key="$1"
+            local val="$2"
+            if grep -q "^${key}=" "$PROP_FILE"; then
+              sed -i "s|^${key}=.*|${key}=${val}|" "$PROP_FILE"
+            else
+              echo "${key}=${val}" >> "$PROP_FILE"
+            fi
+          }
+          set_prop "server-name" "$SERVER_NAME"
+          set_prop "gamemode" "$GAMEMODE"
+          set_prop "difficulty" "$DIFFICULTY"
+          set_prop "max-players" "$MAX_PLAYERS"
+          set_prop "allow-cheats" "$ALLOW_CHEATS"
+          set_prop "server-port" "19132"
+          if [ -n "$LEVEL_SEED" ]; then
+            set_prop "level-seed" "$LEVEL_SEED"
+          fi
+
+      - name: Khởi chạy đường hầm UDP Playit.gg (nếu có PLAYIT_SECRET_KEY)
+        if: ${{ secrets.PLAYIT_SECRET_KEY != '' }}
+        env:
+          PLAYIT_SECRET_KEY: ${{ secrets.PLAYIT_SECRET_KEY }}
+        run: |
+          curl -fsSL https://github.com/playit-cloud/playit-agent/releases/latest/download/playit-linux-amd64 -o playit
+          chmod +x playit
+          nohup ./playit --secret "$PLAYIT_SECRET_KEY" > playit.log 2>&1 &
+          sleep 5
+          echo "Playit.gg đã khởi chạy. Hãy xem địa chỉ kết nối trên bảng điều khiển playit.gg của bạn."
+
+      - name: Khởi chạy máy chủ Minecraft Bedrock
+        env:
+          RUN_MINUTES: ${{ inputs.run_minutes }}
+        run: |
+          MINUTES="${RUN_MINUTES:-120}"
+          if ! [[ "$MINUTES" =~ ^[0-9]+$ ]] || [ "$MINUTES" -lt 1 ] || [ "$MINUTES" -gt 310 ]; then
+            MINUTES=120
+          fi
+          RUN_SECONDS=$((MINUTES * 60))
+          echo "Khởi động bedrock_server trong tối đa ${MINUTES} phút..."
+
+          cd bds_runtime
+          mkfifo /tmp/bds_in
+          tail -f /tmp/bds_in | LD_LIBRARY_PATH=. ./bedrock_server &
+          BDS_PID=$!
+
+          (
+            sleep "$RUN_SECONDS"
+            echo "say Server se tu dong tat va luu the gioi sau 30 giay..." > /tmp/bds_in || true
+            sleep 30
+            echo "stop" > /tmp/bds_in || true
+          ) &
+          TIMER_PID=$!
+
+          wait "$BDS_PID" || true
+          kill "$TIMER_PID" 2>/dev/null || true
+          rm -f /tmp/bds_in
+
+      - name: Đóng gói bản sao lưu thế giới
+        if: always()
+        run: |
+          mkdir -p backup_out
+          cd bds_runtime
+          zip -r ../backup_out/bedrock-world-backup.zip worlds server.properties allowlist.json permissions.json 2>/dev/null || true
+
+      - name: Tải bản sao lưu thế giới lên GitHub Artifacts
+        if: ${{ always() && inputs.save_world_artifact }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: bedrock-world-backup-${{ github.run_number }}
+          path: backup_out/bedrock-world-backup.zip
+          retention-days: 30

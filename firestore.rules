@@ -1,0 +1,268 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Reusable Security Primitives ---
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isBootstrappedAdmin() {
+      return isVerifiedUser() && request.auth.token.email == 'nguyenhphuc956@gmail.com';
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isOwner(ownerId) {
+      return isSignedIn() && request.auth.uid == ownerId;
+    }
+
+    // --- Validation Blueprints ---
+
+    function isValidServerConfig(data) {
+      return data.keys().hasAll([
+        'ownerId',
+        'serverId',
+        'name',
+        'channel',
+        'gamemode',
+        'difficulty',
+        'maxPlayers',
+        'allowCheats',
+        'levelSeed',
+        'port',
+        'notes',
+        'createdAt',
+        'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'ownerId',
+        'serverId',
+        'name',
+        'channel',
+        'gamemode',
+        'difficulty',
+        'maxPlayers',
+        'allowCheats',
+        'levelSeed',
+        'port',
+        'notes',
+        'createdAt',
+        'updatedAt'
+      ])
+      && data.ownerId is string
+      && data.ownerId.size() >= 1
+      && data.ownerId.size() <= 128
+      && data.ownerId.matches('^[a-zA-Z0-9_\\-]+$')
+      && data.ownerId == request.auth.uid
+      && data.serverId is string
+      && data.serverId.size() >= 2
+      && data.serverId.size() <= 32
+      && data.serverId.matches('^[a-z0-9][a-z0-9-_]{1,31}$')
+      && data.name is string
+      && data.name.size() >= 1
+      && data.name.size() <= 64
+      && data.channel is string
+      && data.channel.size() <= 16
+      && data.channel in ['release', 'preview']
+      && data.gamemode is string
+      && data.gamemode.size() <= 16
+      && data.gamemode in ['survival', 'creative', 'adventure']
+      && data.difficulty is string
+      && data.difficulty.size() <= 16
+      && data.difficulty in ['peaceful', 'easy', 'normal', 'hard']
+      && data.maxPlayers is int
+      && data.maxPlayers >= 1
+      && data.maxPlayers <= 100
+      && data.allowCheats is bool
+      && data.levelSeed is string
+      && data.levelSeed.size() <= 64
+      && data.port is int
+      && data.port >= 1024
+      && data.port <= 65530
+      && data.notes is string
+      && data.notes.size() <= 500
+      && data.createdAt is timestamp
+      && data.updatedAt is timestamp;
+    }
+
+    function isValidCommandMacro(data) {
+      return data.keys().hasAll([
+        'ownerId',
+        'name',
+        'category',
+        'description',
+        'commands',
+        'createdAt',
+        'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'ownerId',
+        'name',
+        'category',
+        'description',
+        'commands',
+        'createdAt',
+        'updatedAt'
+      ])
+      && data.ownerId is string
+      && data.ownerId.size() >= 1
+      && data.ownerId.size() <= 128
+      && data.ownerId.matches('^[a-zA-Z0-9_\\-]+$')
+      && data.ownerId == request.auth.uid
+      && data.name is string
+      && data.name.size() >= 1
+      && data.name.size() <= 64
+      && data.category is string
+      && data.category.size() <= 16
+      && data.category in ['world', 'items', 'players', 'admin']
+      && data.description is string
+      && data.description.size() <= 240
+      && data.commands is list
+      && data.commands.size() >= 1
+      && data.commands.size() <= 20
+      && data.commands[0] is string
+      && data.commands[0].size() >= 1
+      && data.commands[0].size() <= 256
+      && data.createdAt is timestamp
+      && data.updatedAt is timestamp;
+    }
+
+    function isValidActivityLog(data) {
+      return data.keys().hasAll([
+        'ownerId',
+        'serverId',
+        'action',
+        'summary',
+        'createdAt'
+      ])
+      && data.keys().hasOnly([
+        'ownerId',
+        'serverId',
+        'action',
+        'summary',
+        'createdAt'
+      ])
+      && data.ownerId is string
+      && data.ownerId.size() >= 1
+      && data.ownerId.size() <= 128
+      && data.ownerId.matches('^[a-zA-Z0-9_\\-]+$')
+      && data.ownerId == request.auth.uid
+      && data.serverId is string
+      && data.serverId.size() >= 1
+      && data.serverId.size() <= 32
+      && data.serverId.matches('^[a-z0-9][a-z0-9-_]{0,31}$')
+      && data.action is string
+      && data.action.size() >= 1
+      && data.action.size() <= 48
+      && data.summary is string
+      && data.summary.size() >= 1
+      && data.summary.size() <= 240
+      && data.createdAt is timestamp;
+    }
+
+    // --- Collection Rules ---
+
+    match /serverConfigs/{configId} {
+      allow get: if isValidId(configId) && (isOwner(existing().ownerId) || isBootstrappedAdmin());
+      allow list: if isSignedIn() && (existing().ownerId == request.auth.uid || isBootstrappedAdmin());
+
+      allow create: if isVerifiedUser()
+        && isValidId(configId)
+        && isValidServerConfig(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedUser()
+        && isValidId(configId)
+        && isValidServerConfig(incoming())
+        && (isOwner(existing().ownerId) || isBootstrappedAdmin())
+        && incoming().ownerId == existing().ownerId
+        && incoming().serverId == existing().serverId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'name',
+          'channel',
+          'gamemode',
+          'difficulty',
+          'maxPlayers',
+          'allowCheats',
+          'levelSeed',
+          'port',
+          'notes',
+          'updatedAt'
+        ]);
+
+      allow delete: if isVerifiedUser()
+        && isValidId(configId)
+        && (isOwner(existing().ownerId) || isBootstrappedAdmin());
+    }
+
+    match /commandMacros/{macroId} {
+      allow get: if isValidId(macroId) && (isOwner(existing().ownerId) || isBootstrappedAdmin());
+      allow list: if isSignedIn() && (existing().ownerId == request.auth.uid || isBootstrappedAdmin());
+
+      allow create: if isVerifiedUser()
+        && isValidId(macroId)
+        && isValidCommandMacro(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedUser()
+        && isValidId(macroId)
+        && isValidCommandMacro(incoming())
+        && (isOwner(existing().ownerId) || isBootstrappedAdmin())
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'name',
+          'category',
+          'description',
+          'commands',
+          'updatedAt'
+        ]);
+
+      allow delete: if isVerifiedUser()
+        && isValidId(macroId)
+        && (isOwner(existing().ownerId) || isBootstrappedAdmin());
+    }
+
+    match /activityLogs/{logId} {
+      allow get: if isValidId(logId) && (isOwner(existing().ownerId) || isBootstrappedAdmin());
+      allow list: if isSignedIn() && (existing().ownerId == request.auth.uid || isBootstrappedAdmin());
+
+      allow create: if isVerifiedUser()
+        && isValidId(logId)
+        && isValidActivityLog(incoming())
+        && incoming().createdAt == request.time;
+
+      allow update: if false;
+
+      allow delete: if isVerifiedUser()
+        && isValidId(logId)
+        && (isOwner(existing().ownerId) || isBootstrappedAdmin());
+    }
+  }
+}
