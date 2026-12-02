@@ -18,7 +18,7 @@ interface SettingDef {
   options?: Array<{ value: string; label: string }>;
 }
 
-const SETTING_DEFS: SettingDef[] = [
+const BEDROCK_SETTING_DEFS: SettingDef[] = [
   {
     key: 'server-name',
     label: 'Tên máy chủ (MOTD)',
@@ -180,9 +180,121 @@ const SETTING_DEFS: SettingDef[] = [
   },
 ];
 
+const JAVA_SETTING_DEFS: SettingDef[] = [
+  {
+    key: 'motd',
+    label: 'Tên hiển thị máy chủ (MOTD)',
+    description: 'Dòng mô tả hiển thị trong danh sách máy chủ Minecraft Java.',
+    group: 'basic',
+    type: 'text',
+  },
+  {
+    key: 'gamemode',
+    label: 'Chế độ chơi mặc định',
+    description: 'Chế độ chơi gán cho người chơi mới vào thế giới.',
+    group: 'basic',
+    type: 'select',
+    options: [
+      { value: 'survival', label: 'Sinh tồn (survival)' },
+      { value: 'creative', label: 'Sáng tạo (creative)' },
+      { value: 'adventure', label: 'Phiêu lưu (adventure)' },
+    ],
+  },
+  {
+    key: 'difficulty',
+    label: 'Độ khó',
+    description: 'Mức sát thương và độ nguy hiểm của quái vật.',
+    group: 'basic',
+    type: 'select',
+    options: [
+      { value: 'peaceful', label: 'Hòa bình (peaceful)' },
+      { value: 'easy', label: 'Dễ (easy)' },
+      { value: 'normal', label: 'Thường (normal)' },
+      { value: 'hard', label: 'Khó (hard)' },
+    ],
+  },
+  {
+    key: 'enable-command-block',
+    label: 'Bật Khối Lệnh (Command Blocks)',
+    description: 'Cho phép đặt và chạy lệnh trong Command Block.',
+    group: 'basic',
+    type: 'boolean',
+  },
+  {
+    key: 'pvp',
+    label: 'Cho phép PvP',
+    description: 'Cho phép người chơi tấn công lẫn nhau.',
+    group: 'basic',
+    type: 'boolean',
+  },
+  {
+    key: 'max-players',
+    label: 'Số người chơi tối đa',
+    description: 'Giới hạn người chơi truy cập cùng lúc.',
+    group: 'basic',
+    type: 'number',
+  },
+  {
+    key: 'level-name',
+    label: 'Tên thư mục thế giới',
+    description: 'Mặc định là world (đi kèm world_nether và world_the_end).',
+    group: 'world',
+    type: 'text',
+  },
+  {
+    key: 'level-seed',
+    label: 'Seed thế giới',
+    description: 'Chuỗi seed dùng khi tạo thế giới mới.',
+    group: 'world',
+    type: 'text',
+  },
+  {
+    key: 'spawn-protection',
+    label: 'Bán kính bảo vệ điểm hồi sinh',
+    description: 'Số khối quanh điểm spawn chỉ OP mới được phá (0 = tắt bảo vệ).',
+    group: 'world',
+    type: 'number',
+  },
+  {
+    key: 'server-port',
+    label: 'Cổng Java (TCP)',
+    description: 'Cổng mặc định của Minecraft Java là 25565.',
+    group: 'network',
+    type: 'number',
+  },
+  {
+    key: 'view-distance',
+    label: 'Tầm nhìn tối đa (Chunks)',
+    description: 'Số chunk gửi tới người chơi (khuyến nghị 8–10 trên container web).',
+    group: 'network',
+    type: 'number',
+  },
+  {
+    key: 'simulation-distance',
+    label: 'Khoảng cách mô phỏng (Simulation distance)',
+    description: 'Phạm vi chunk xung quanh người chơi cập nhật mob/redstone (khuyến nghị 6–8).',
+    group: 'network',
+    type: 'number',
+  },
+  {
+    key: 'online-mode',
+    label: 'Xác thực tài khoản Mojang/Microsoft (online-mode)',
+    description: 'Bật để chỉ cho tài khoản bản quyền; tắt nếu chơi chế độ offline/LAN.',
+    group: 'security',
+    type: 'boolean',
+  },
+  {
+    key: 'white-list',
+    label: 'Bật danh sách cho phép (Whitelist)',
+    description: 'Chỉ những người chơi có tên trong whitelist.json mới được vào.',
+    group: 'security',
+    type: 'boolean',
+  },
+];
+
 const GROUP_LABELS: Record<SettingDef['group'], string> = {
   basic: 'Cơ bản & Lối chơi',
-  world: 'Thế giới & Gói tài nguyên',
+  world: 'Thế giới & Bảo vệ',
   network: 'Mạng & Hiệu năng',
   security: 'Bảo mật & Phân quyền',
 };
@@ -194,6 +306,8 @@ export function ConfigView({ server, onServerUpdated, onNotify }: ConfigViewProp
   const [saving, setSaving] = useState(false);
   const [search, setSearch] = useState('');
   const [showAdvanced, setShowAdvanced] = useState(false);
+
+  const activeDefs = server.engine === 'bedrock' ? BEDROCK_SETTING_DEFS : JAVA_SETTING_DEFS;
 
   useEffect(() => {
     let cancelled = false;
@@ -227,18 +341,18 @@ export function ConfigView({ server, onServerUpdated, onNotify }: ConfigViewProp
     return false;
   }, [props, original]);
 
-  const knownKeys = useMemo(() => new Set(SETTING_DEFS.map((d) => d.key)), []);
+  const knownKeys = useMemo(() => new Set(activeDefs.map((d) => d.key)), [activeDefs]);
 
   const filteredDefs = useMemo(() => {
     const q = search.trim().toLowerCase();
-    if (!q) return SETTING_DEFS;
-    return SETTING_DEFS.filter(
+    if (!q) return activeDefs;
+    return activeDefs.filter(
       (d) =>
         d.key.toLowerCase().includes(q) ||
         d.label.toLowerCase().includes(q) ||
         d.description.toLowerCase().includes(q)
     );
-  }, [search]);
+  }, [search, activeDefs]);
 
   const extraKeys = useMemo(() => {
     const q = search.trim().toLowerCase();

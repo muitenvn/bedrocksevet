@@ -1,6 +1,11 @@
 import React, { useState } from 'react';
-import { X, Server, AlertCircle } from 'lucide-react';
-import type { BedrockChannel, BedrockReleaseInfo, ServerSummary } from '../../server/types';
+import { X, Server, AlertCircle, Layers, Cpu, Smartphone } from 'lucide-react';
+import type {
+  BedrockChannel,
+  BedrockReleaseInfo,
+  ServerEngine,
+  ServerSummary,
+} from '../../server/types';
 import { api } from '../lib/api';
 
 interface CreateServerModalProps {
@@ -9,22 +14,27 @@ interface CreateServerModalProps {
   onCreated: (server: ServerSummary) => void;
 }
 
+const FALLBACK_PAPER_VERSIONS = ['1.21.11', '1.21.10', '1.21.8', '1.21.4'];
+
 export function CreateServerModal({ releases, onClose, onCreated }: CreateServerModalProps) {
+  const [engine, setEngine] = useState<ServerEngine>('bedrock');
   const [name, setName] = useState('Thế Giới Sinh Tồn');
   const [id, setId] = useState('survival-1');
   const [channel, setChannel] = useState<BedrockChannel>('release');
+  const paperOptions =
+    releases?.paperVersions && releases.paperVersions.length > 0
+      ? releases.paperVersions
+      : FALLBACK_PAPER_VERSIONS;
+  const [paperVersion, setPaperVersion] = useState(paperOptions[0] || '1.21.11');
   const [gamemode, setGamemode] = useState<'survival' | 'creative' | 'adventure'>('survival');
   const [difficulty, setDifficulty] = useState<'peaceful' | 'easy' | 'normal' | 'hard'>('normal');
   const [maxPlayers, setMaxPlayers] = useState(10);
   const [allowCheats, setAllowCheats] = useState(true);
   const [levelSeed, setLevelSeed] = useState('');
   const [port, setPort] = useState('');
+  const [bedrockPort, setBedrockPort] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
-
-  const handleNameChange = (value: string) => {
-    setName(value);
-  };
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -34,13 +44,17 @@ export function CreateServerModal({ releases, onClose, onCreated }: CreateServer
       const res = await api.createServer({
         id: id.trim().toLowerCase(),
         name: name.trim(),
+        engine,
         channel,
+        paperVersion: engine === 'bedrock' ? undefined : paperVersion,
         gamemode,
         difficulty,
         maxPlayers,
         allowCheats,
         levelSeed: levelSeed.trim(),
         port: port.trim() ? Number(port) : undefined,
+        bedrockPort:
+          engine === 'java-bedrock' && bedrockPort.trim() ? Number(bedrockPort) : undefined,
       });
       onCreated(res.server);
     } catch (err) {
@@ -62,7 +76,7 @@ export function CreateServerModal({ releases, onClose, onCreated }: CreateServer
           <div className="flex items-center gap-2.5">
             <Server className="w-5 h-5 text-emerald-400" />
             <h2 id="create-server-title" className="text-base font-semibold text-white">
-              Tạo máy chủ Minecraft Bedrock mới
+              Tạo máy chủ Minecraft mới
             </h2>
           </div>
           <button
@@ -76,6 +90,68 @@ export function CreateServerModal({ releases, onClose, onCreated }: CreateServer
         </div>
 
         <form onSubmit={handleSubmit} className="p-6 overflow-y-auto space-y-5">
+          {/* Engine Mode Selector */}
+          <div>
+            <label className="block text-xs font-medium text-slate-300 mb-2">
+              Chọn chế độ máy chủ
+            </label>
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <button
+                type="button"
+                onClick={() => setEngine('bedrock')}
+                className={`text-left p-3.5 rounded-lg border transition-colors ${
+                  engine === 'bedrock'
+                    ? 'bg-emerald-500/10 border-emerald-500/50 text-white'
+                    : 'bg-[#0B0F14] border-white/[0.08] text-slate-300 hover:border-white/20'
+                }`}
+              >
+                <div className="flex items-center gap-2 text-sm font-semibold">
+                  <Smartphone className="w-4 h-4 text-emerald-400 shrink-0" />
+                  <span>Bedrock thuần</span>
+                </div>
+                <p className="text-xs text-slate-400 mt-1 leading-relaxed">
+                  Mojang BDS chính chủ · Cổng UDP 19132. Nhẹ, tối ưu cho điện thoại/console/Windows.
+                </p>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setEngine('java')}
+                className={`text-left p-3.5 rounded-lg border transition-colors ${
+                  engine === 'java'
+                    ? 'bg-emerald-500/10 border-emerald-500/50 text-white'
+                    : 'bg-[#0B0F14] border-white/[0.08] text-slate-300 hover:border-white/20'
+                }`}
+              >
+                <div className="flex items-center gap-2 text-sm font-semibold">
+                  <Cpu className="w-4 h-4 text-emerald-400 shrink-0" />
+                  <span>Java thuần</span>
+                </div>
+                <p className="text-xs text-slate-400 mt-1 leading-relaxed">
+                  PaperMC chạy Java 21 · Cổng TCP 25565. Hỗ trợ cài plugin trong thư mục plugins/.
+                </p>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setEngine('java-bedrock')}
+                className={`text-left p-3.5 rounded-lg border transition-colors ${
+                  engine === 'java-bedrock'
+                    ? 'bg-emerald-500/10 border-emerald-500/50 text-white'
+                    : 'bg-[#0B0F14] border-white/[0.08] text-slate-300 hover:border-white/20'
+                }`}
+              >
+                <div className="flex items-center gap-2 text-sm font-semibold">
+                  <Layers className="w-4 h-4 text-emerald-400 shrink-0" />
+                  <span>Java + Bedrock</span>
+                </div>
+                <p className="text-xs text-slate-400 mt-1 leading-relaxed">
+                  PaperMC + GeyserMC + Floodgate. Java (TCP) &amp; Bedrock (UDP) chơi chung 1 thế giới.
+                </p>
+              </button>
+            </div>
+          </div>
+
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
             <div>
               <label className="block text-xs font-medium text-slate-300 mb-1.5">
@@ -86,7 +162,7 @@ export function CreateServerModal({ releases, onClose, onCreated }: CreateServer
                 required
                 maxLength={64}
                 value={name}
-                onChange={(e) => handleNameChange(e.target.value)}
+                onChange={(e) => setName(e.target.value)}
                 placeholder="Ví dụ: Sinh tồn cùng bạn bè"
                 className="w-full h-10 px-3 rounded-lg bg-[#0B0F14] border border-white/[0.1] text-sm text-white focus:outline-none focus:border-emerald-500"
               />
@@ -111,46 +187,77 @@ export function CreateServerModal({ releases, onClose, onCreated }: CreateServer
             </div>
           </div>
 
-          <div>
-            <label className="block text-xs font-medium text-slate-300 mb-2">
-              Phiên bản Minecraft Bedrock chính chủ từ Mojang
-            </label>
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              <button
-                type="button"
-                onClick={() => setChannel('release')}
-                className={`text-left p-3.5 rounded-lg border transition-colors ${
-                  channel === 'release'
-                    ? 'bg-emerald-500/10 border-emerald-500/50 text-white'
-                    : 'bg-[#0B0F14] border-white/[0.08] text-slate-300 hover:border-white/20'
-                }`}
-              >
-                <div className="text-sm font-semibold">Bản ổn định (Release)</div>
-                <div className="text-xs text-slate-400 mt-0.5 font-mono tabular-nums">
-                  {releases?.release?.version
-                    ? `Phiên bản ${releases.release.version}`
-                    : 'Tự động tải bản mới nhất'}
-                </div>
-              </button>
+          {/* Engine-specific version selector */}
+          {engine === 'bedrock' ? (
+            <div>
+              <label className="block text-xs font-medium text-slate-300 mb-2">
+                Phiên bản Minecraft Bedrock chính chủ từ Mojang
+              </label>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <button
+                  type="button"
+                  onClick={() => setChannel('release')}
+                  className={`text-left p-3.5 rounded-lg border transition-colors ${
+                    channel === 'release'
+                      ? 'bg-emerald-500/10 border-emerald-500/50 text-white'
+                      : 'bg-[#0B0F14] border-white/[0.08] text-slate-300 hover:border-white/20'
+                  }`}
+                >
+                  <div className="text-sm font-semibold">Bản ổn định (Release)</div>
+                  <div className="text-xs text-slate-400 mt-0.5 font-mono tabular-nums">
+                    {releases?.release?.version
+                      ? `Phiên bản ${releases.release.version}`
+                      : 'Tự động tải bản mới nhất'}
+                  </div>
+                </button>
 
-              <button
-                type="button"
-                onClick={() => setChannel('preview')}
-                className={`text-left p-3.5 rounded-lg border transition-colors ${
-                  channel === 'preview'
-                    ? 'bg-emerald-500/10 border-emerald-500/50 text-white'
-                    : 'bg-[#0B0F14] border-white/[0.08] text-slate-300 hover:border-white/20'
-                }`}
-              >
-                <div className="text-sm font-semibold">Bản thử nghiệm (Preview)</div>
-                <div className="text-xs text-slate-400 mt-0.5 font-mono tabular-nums">
-                  {releases?.preview?.version
-                    ? `Phiên bản ${releases.preview.version}`
-                    : 'Tự động tải bản Preview'}
-                </div>
-              </button>
+                <button
+                  type="button"
+                  onClick={() => setChannel('preview')}
+                  className={`text-left p-3.5 rounded-lg border transition-colors ${
+                    channel === 'preview'
+                      ? 'bg-emerald-500/10 border-emerald-500/50 text-white'
+                      : 'bg-[#0B0F14] border-white/[0.08] text-slate-300 hover:border-white/20'
+                  }`}
+                >
+                  <div className="text-sm font-semibold">Bản thử nghiệm (Preview)</div>
+                  <div className="text-xs text-slate-400 mt-0.5 font-mono tabular-nums">
+                    {releases?.preview?.version
+                      ? `Phiên bản ${releases.preview.version}`
+                      : 'Tự động tải bản Preview'}
+                  </div>
+                </button>
+              </div>
             </div>
-          </div>
+          ) : (
+            <div className="p-4 rounded-lg bg-[#0B0F14] border border-white/[0.08] space-y-3">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 items-center">
+                <div>
+                  <label className="block text-xs font-medium text-slate-300 mb-1.5">
+                    Phiên bản PaperMC (Java 21 LTS)
+                  </label>
+                  <select
+                    value={paperVersion}
+                    onChange={(e) => setPaperVersion(e.target.value)}
+                    className="w-full h-10 px-3 rounded-lg bg-[#121821] border border-white/[0.1] font-mono text-sm text-white focus:outline-none focus:border-emerald-500"
+                  >
+                    {paperOptions.map((ver) => (
+                      <option key={ver} value={ver}>
+                        PaperMC {ver}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div className="text-xs text-slate-400 leading-relaxed">
+                  Lần đầu tạo máy chủ Java sẽ tự tải gói Java 21 (~45 MB) và PaperMC
+                  {engine === 'java-bedrock'
+                    ? ' kèm GeyserMC + Floodgate (~65 MB, người chơi Bedrock vào không cần tài khoản Java).'
+                    : '.'}{' '}
+                  Khi tạo máy chủ, bạn đồng ý với điều khoản Minecraft EULA của Mojang.
+                </div>
+              </div>
+            </div>
+          )}
 
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
             <div>
@@ -201,7 +308,11 @@ export function CreateServerModal({ releases, onClose, onCreated }: CreateServer
             </div>
           </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+          <div
+            className={`grid grid-cols-1 gap-4 ${
+              engine === 'java-bedrock' ? 'sm:grid-cols-3' : 'sm:grid-cols-2'
+            }`}
+          >
             <div>
               <label className="block text-xs font-medium text-slate-300 mb-1.5">
                 Seed thế giới (tùy chọn)
@@ -217,7 +328,9 @@ export function CreateServerModal({ releases, onClose, onCreated }: CreateServer
 
             <div>
               <label className="block text-xs font-medium text-slate-300 mb-1.5">
-                Cổng UDP (để trống = tự chọn từ 19132)
+                {engine === 'bedrock'
+                  ? 'Cổng Bedrock UDP (mặc định 19132)'
+                  : 'Cổng Java TCP (mặc định 25565)'}
               </label>
               <input
                 type="number"
@@ -225,10 +338,27 @@ export function CreateServerModal({ releases, onClose, onCreated }: CreateServer
                 max={65530}
                 value={port}
                 onChange={(e) => setPort(e.target.value)}
-                placeholder="19132"
+                placeholder={engine === 'bedrock' ? '19132' : '25565'}
                 className="w-full h-10 px-3 rounded-lg bg-[#0B0F14] border border-white/[0.1] font-mono tabular-nums text-sm text-white focus:outline-none focus:border-emerald-500"
               />
             </div>
+
+            {engine === 'java-bedrock' && (
+              <div>
+                <label className="block text-xs font-medium text-slate-300 mb-1.5">
+                  Cổng Bedrock UDP (mặc định 19132)
+                </label>
+                <input
+                  type="number"
+                  min={1024}
+                  max={65530}
+                  value={bedrockPort}
+                  onChange={(e) => setBedrockPort(e.target.value)}
+                  placeholder="19132"
+                  className="w-full h-10 px-3 rounded-lg bg-[#0B0F14] border border-white/[0.1] font-mono tabular-nums text-sm text-white focus:outline-none focus:border-emerald-500"
+                />
+              </div>
+            )}
           </div>
 
           <label className="flex items-center gap-3 p-3.5 rounded-lg bg-[#0B0F14] border border-white/[0.08] cursor-pointer">
@@ -239,9 +369,13 @@ export function CreateServerModal({ releases, onClose, onCreated }: CreateServer
               className="w-4 h-4 accent-emerald-500 rounded"
             />
             <div>
-              <div className="text-sm font-medium text-white">Cho phép lệnh quản trị (Allow Cheats)</div>
+              <div className="text-sm font-medium text-white">
+                {engine === 'bedrock'
+                  ? 'Cho phép lệnh quản trị (Allow Cheats)'
+                  : 'Cho phép khối lệnh (Command Blocks)'}
+              </div>
               <div className="text-xs text-slate-400">
-                Cho phép dùng các lệnh như /gamemode, /give, /tp, /time, /weather trực tiếp từ bảng điều khiển.
+                Cho phép chạy lệnh quản trị như /gamemode, /give, /tp, /time, /weather trực tiếp từ bảng điều khiển.
               </div>
             </div>
           </label>
@@ -266,7 +400,13 @@ export function CreateServerModal({ releases, onClose, onCreated }: CreateServer
               disabled={submitting}
               className="h-10 px-5 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-sm font-medium text-white transition-colors whitespace-nowrap"
             >
-              {submitting ? 'Đang tạo và tải Bedrock...' : 'Tạo máy chủ ngay'}
+              {submitting
+                ? 'Đang tạo và tải máy chủ...'
+                : engine === 'bedrock'
+                ? 'Tạo máy chủ Bedrock'
+                : engine === 'java'
+                ? 'Tạo máy chủ Java'
+                : 'Tạo máy chủ Java + Bedrock'}
             </button>
           </div>
         </form>

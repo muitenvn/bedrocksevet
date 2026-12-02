@@ -21,9 +21,15 @@ import {
   Cloud,
 } from 'lucide-react';
 import { onAuthStateChanged, type User } from 'firebase/auth';
-import type { ConsoleLine, ServerStatus, ServerSummary } from '../server/types';
-import { api, getAuthToken, getWebSocketUrl, setAuthToken, type SystemInfo } from './lib/api';
-import { auth, logCloudActivity } from './lib/firebase';
+import type {
+  ConsoleLine,
+  PlayitTunnelInfo,
+  ServerEngine,
+  ServerStatus,
+  ServerSummary,
+} from '../server/types';
+import { api, getFreshIdToken, getWebSocketUrl, type SystemInfo } from './lib/api';
+import { auth, logCloudActivity, signOutFirebase } from './lib/firebase';
 import { AuthGate } from './components/AuthGate';
 import { CreateServerModal } from './components/CreateServerModal';
 import { ConsoleView } from './components/ConsoleView';
@@ -51,7 +57,11 @@ interface ToastMessage {
   type: 'success' | 'error';
 }
 
-const NAV_ITEMS: Array<{ id: TabId; label: string; icon: React.ComponentType<{ className?: string }> }> = [
+const NAV_ITEMS: Array<{
+  id: TabId;
+  label: string;
+  icon: React.ComponentType<{ className?: string }>;
+}> = [
   { id: 'console', label: 'Bảng điều khiển', icon: Terminal },
   { id: 'files', label: 'Trình quản lý tệp', icon: FolderOpen },
   { id: 'config', label: 'Cấu hình', icon: Settings },
@@ -71,21 +81,17 @@ const STATUS_META: Record<ServerStatus, { label: string; textClass: string }> = 
   error: { label: 'Gặp lỗi', textClass: 'text-red-400' },
 };
 
-export default function App() {
-  const [authState, setAuthState] = useState<{
-    checked: boolean;
-    configured: boolean;
-    viaEnv: boolean;
-    authenticated: boolean;
-  }>({
-    checked: false,
-    configured: false,
-    viaEnv: false,
-    authenticated: Boolean(getAuthToken()),
-  });
+const ENGINE_LABEL: Record<ServerEngine, string> = {
+  bedrock: 'Bedrock',
+  java: 'Java',
+  'java-bedrock': 'Java + Bedrock',
+};
 
+export default function App() {
+  const [authChecked, setAuthChecked] = useState(false);
   const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
   const [systemInfo, setSystemInfo] = useState<SystemInfo | null>(null);
+  const [playit, setPlayit] = useState<PlayitTunnelInfo | null>(null);
   const [servers, setServers] = useState<ServerSummary[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState<TabId>('console');
@@ -107,35 +113,31 @@ export default function App() {
     setToasts((prev) => [...prev.slice(-3), { id, text, type }]);
     setTimeout(() => {
       setToasts((prev) => prev.filter((t) => t.id !== id));
-    }, 4200);
+    }, 4500);
   }, []);
 
-  // 1. Check auth status & Firebase user on mount
+  // 1. Observe Google Sign-In state via Firebase Auth (persisted automatically)
   useEffect(() => {
     const unsubFirebase = onAuthStateChanged(auth, (u) => {
       setFirebaseUser(u);
+      setAuthChecked(true);
+      if (!u) {
+        setServers([]);
+        setSelectedId(null);
+        setLogs([]);
+        setSystemInfo(null);
+        setPlayit(null);
+      }
     });
-    api
-      .authStatus()
-      .then((res) => {
-        setAuthState((prev) => ({
-          ...prev,
-          checked: true,
-          configured: res.configured,
-          viaEnv: res.viaEnv,
-        }));
-      })
-      .catch(() => {
-        setAuthState((prev) => ({ ...prev, checked: true }));
-      });
     return () => unsubFirebase();
   }, []);
 
-  // 2. Load initial servers & host system info when authenticated
+  // 2. Load initial servers & host system info when signed in with Google
   const refreshAll = useCallback(async () => {
     try {
       const [sysRes, srvRes] = await Promise.all([api.systemInfo(), api.listServers()]);
       setSystemInfo(sysRes);
+      setPlayit(sysRes.playit);
       setServers(srvRes.servers);
       setSelectedId((prev) => {
         if (prev && srvRes.servers.some((s) => s.id === prev)) return prev;
@@ -143,83 +145,89 @@ export default function App() {
       });
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Không thể tải dữ liệu máy chủ.';
-      if (msg.includes('401') || msg.includes('hết hạn')) {
-        setAuthToken(null);
-        setAuthState((prev) => ({ ...prev, authenticated: false }));
-      } else {
-        notify(msg, 'error');
-      }
+      notify(msg, 'error');
     }
   }, [notify]);
 
   useEffect(() => {
-    if (authState.authenticated) {
+    if (firebaseUser) {
       void refreshAll();
     }
-  }, [authState.authenticated, refreshAll]);
+  }, [firebaseUser, refreshAll]);
 
-  // 3. WebSocket real-time subscription with auto-reconnect
+  // 3. WebSocket real-time subscription with fresh Firebase ID Token
   useEffect(() => {
-    if (!authState.authenticated) return;
+    if (!firebaseUser) return;
 
     let closedManually = false;
     let reconnectTimer: number | null = null;
 
-    const connect = () => {
-      const ws = new WebSocket(getWebSocketUrl(selectedIdRef.current ?? undefined));
-      wsRef.current = ws;
+    const connect = async () => {
+      try {
+        const token = await getFreshIdToken(false);
+        if (!token || closedManually) return;
+        const ws = new WebSocket(getWebSocketUrl(token, selectedIdRef.current ?? undefined));
+        wsRef.current = ws;
 
-      ws.onopen = () => {
-        setWsConnected(true);
-        if (selectedIdRef.current) {
-          ws.send(JSON.stringify({ type: 'subscribe', serverId: selectedIdRef.current }));
-        }
-      };
-
-      ws.onmessage = (event) => {
-        try {
-          const msg = JSON.parse(event.data as string) as
-            | { type: 'init'; server: ServerSummary; logs: ConsoleLine[] }
-            | { type: 'console'; serverId: string; line: ConsoleLine }
-            | { type: 'state'; server: ServerSummary }
-            | { type: 'error'; message: string };
-
-          if (msg.type === 'init') {
-            setLogs(msg.logs);
-            setServers((prev) =>
-              prev.map((s) => (s.id === msg.server.id ? msg.server : s))
-            );
-          } else if (msg.type === 'console') {
-            if (msg.serverId === selectedIdRef.current) {
-              setLogs((prev) => {
-                if (prev.some((l) => l.id === msg.line.id)) return prev;
-                const next = [...prev, msg.line];
-                return next.length > 600 ? next.slice(next.length - 600) : next;
-              });
-            }
-          } else if (msg.type === 'state') {
-            setServers((prev) => {
-              const exists = prev.some((s) => s.id === msg.server.id);
-              if (!exists) return [msg.server, ...prev];
-              return prev.map((s) => (s.id === msg.server.id ? msg.server : s));
-            });
-          } else if (msg.type === 'error') {
-            notify(msg.message, 'error');
+        ws.onopen = () => {
+          setWsConnected(true);
+          if (selectedIdRef.current) {
+            ws.send(JSON.stringify({ type: 'subscribe', serverId: selectedIdRef.current }));
           }
-        } catch {
-          // ignore malformed frames
-        }
-      };
+        };
 
-      ws.onclose = () => {
-        setWsConnected(false);
+        ws.onmessage = (event) => {
+          try {
+            const msg = JSON.parse(event.data as string) as
+              | { type: 'init'; server: ServerSummary; logs: ConsoleLine[] }
+              | { type: 'console'; serverId: string; line: ConsoleLine }
+              | { type: 'state'; server: ServerSummary }
+              | { type: 'playit'; playit: PlayitTunnelInfo }
+              | { type: 'error'; message: string };
+
+            if (msg.type === 'init') {
+              setLogs(msg.logs);
+              setServers((prev) =>
+                prev.map((s) => (s.id === msg.server.id ? msg.server : s))
+              );
+            } else if (msg.type === 'console') {
+              if (msg.serverId === selectedIdRef.current) {
+                setLogs((prev) => {
+                  if (prev.some((l) => l.id === msg.line.id)) return prev;
+                  const next = [...prev, msg.line];
+                  return next.length > 600 ? next.slice(next.length - 600) : next;
+                });
+              }
+            } else if (msg.type === 'state') {
+              setServers((prev) => {
+                const exists = prev.some((s) => s.id === msg.server.id);
+                if (!exists) return [msg.server, ...prev];
+                return prev.map((s) => (s.id === msg.server.id ? msg.server : s));
+              });
+            } else if (msg.type === 'playit') {
+              setPlayit(msg.playit);
+            } else if (msg.type === 'error') {
+              notify(msg.message, 'error');
+            }
+          } catch {
+            // ignore malformed frames
+          }
+        };
+
+        ws.onclose = () => {
+          setWsConnected(false);
+          if (!closedManually) {
+            reconnectTimer = window.setTimeout(() => void connect(), 2500);
+          }
+        };
+      } catch {
         if (!closedManually) {
-          reconnectTimer = window.setTimeout(connect, 2500);
+          reconnectTimer = window.setTimeout(() => void connect(), 3000);
         }
-      };
+      }
     };
 
-    connect();
+    void connect();
 
     return () => {
       closedManually = true;
@@ -227,7 +235,7 @@ export default function App() {
       wsRef.current?.close();
       wsRef.current = null;
     };
-  }, [authState.authenticated, notify]);
+  }, [firebaseUser, notify]);
 
   // Subscribe when selected server changes
   useEffect(() => {
@@ -239,7 +247,7 @@ export default function App() {
     const ws = wsRef.current;
     if (ws && ws.readyState === WebSocket.OPEN) {
       ws.send(JSON.stringify({ type: 'subscribe', serverId: selectedId }));
-    } else if (authState.authenticated) {
+    } else if (firebaseUser) {
       api
         .getServer(selectedId)
         .then((res) => {
@@ -249,7 +257,7 @@ export default function App() {
           // ignore
         });
     }
-  }, [selectedId, authState.authenticated]);
+  }, [selectedId, firebaseUser]);
 
   const selectedServer = servers.find((s) => s.id === selectedId) ?? null;
 
@@ -266,15 +274,27 @@ export default function App() {
       setServers((prev) => prev.map((s) => (s.id === res.server.id ? res.server : s)));
       if (action === 'start') {
         notify('Đã gửi lệnh khởi động máy chủ.', 'success');
-        void logCloudActivity(selectedServer.id, 'start', `Khởi động máy chủ "${selectedServer.name}"`).catch(() => {});
+        void logCloudActivity(
+          selectedServer.id,
+          'start',
+          `Khởi động máy chủ "${selectedServer.name}"`
+        ).catch(() => {});
       }
       if (action === 'stop') {
         notify('Đang dừng máy chủ và lưu thế giới...', 'success');
-        void logCloudActivity(selectedServer.id, 'stop', `Dừng máy chủ "${selectedServer.name}"`).catch(() => {});
+        void logCloudActivity(
+          selectedServer.id,
+          'stop',
+          `Dừng máy chủ "${selectedServer.name}"`
+        ).catch(() => {});
       }
       if (action === 'restart') {
         notify('Đã khởi động lại máy chủ.', 'success');
-        void logCloudActivity(selectedServer.id, 'restart', `Khởi động lại máy chủ "${selectedServer.name}"`).catch(() => {});
+        void logCloudActivity(
+          selectedServer.id,
+          'restart',
+          `Khởi động lại máy chủ "${selectedServer.name}"`
+        ).catch(() => {});
       }
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Thao tác nguồn thất bại.', 'error');
@@ -305,30 +325,21 @@ export default function App() {
     }
   };
 
-  const handleSignOut = () => {
+  const handleSignOut = async () => {
     wsRef.current?.close();
-    setAuthToken(null);
-    setAuthState((prev) => ({ ...prev, authenticated: false, configured: true }));
+    await signOutFirebase();
   };
 
-  if (!authState.checked) {
+  if (!authChecked) {
     return (
       <div className="min-h-screen bg-[#0B0F14] flex items-center justify-center text-sm text-slate-400">
-        Đang kết nối máy chủ điều khiển...
+        Đang kiểm tra tài khoản Google...
       </div>
     );
   }
 
-  if (!authState.authenticated) {
-    return (
-      <AuthGate
-        configured={authState.configured}
-        viaEnv={authState.viaEnv}
-        onAuthenticated={() =>
-          setAuthState((prev) => ({ ...prev, configured: true, authenticated: true }))
-        }
-      />
-    );
+  if (!firebaseUser) {
+    return <AuthGate />;
   }
 
   const activeNavMeta = NAV_ITEMS.find((n) => n.id === activeTab) ?? NAV_ITEMS[0];
@@ -340,11 +351,7 @@ export default function App() {
       {/* Brand Zone */}
       <div className="h-16 px-5 border-b border-white/[0.08] flex items-center justify-between shrink-0">
         <div className="flex items-center gap-2.5 min-w-0">
-          <svg
-            viewBox="0 0 28 28"
-            className="w-7 h-7 shrink-0"
-            aria-hidden="true"
-          >
+          <svg viewBox="0 0 28 28" className="w-7 h-7 shrink-0" aria-hidden="true">
             <polygon points="14,2 25,8 14,14 3,8" fill="#22C55E" />
             <polygon points="3,8 14,14 14,26 3,20" fill="#15803D" />
             <polygon points="25,8 14,14 14,26 25,20" fill="#166534" />
@@ -391,10 +398,10 @@ export default function App() {
             }}
             className="w-full py-2.5 px-3 rounded-lg border border-dashed border-white/[0.15] hover:border-emerald-500/50 text-xs text-slate-400 hover:text-emerald-300 transition-colors text-left"
           >
-            + Tạo máy chủ Bedrock đầu tiên
+            + Tạo máy chủ Minecraft đầu tiên
           </button>
         ) : (
-          <div className="space-y-1 max-h-40 overflow-y-auto">
+          <div className="space-y-1 max-h-44 overflow-y-auto">
             {servers.map((srv) => {
               const active = srv.id === selectedId;
               const st = STATUS_META[srv.status];
@@ -415,6 +422,8 @@ export default function App() {
                   <div className="text-xs font-semibold truncate">{srv.name}</div>
                   <div className="mt-0.5 text-[11px] text-slate-400 flex items-center gap-1.5 truncate">
                     <span className={st.textClass}>{st.label}</span>
+                    <span>·</span>
+                    <span>{ENGINE_LABEL[srv.engine]}</span>
                     <span>·</span>
                     <span className="font-mono tabular-nums">:{srv.port}</span>
                   </div>
@@ -455,14 +464,14 @@ export default function App() {
         })}
       </nav>
 
-      {/* Bottom Host Info & Danger Zone */}
+      {/* Bottom Host Info, Google Profile & Danger Zone */}
       <div className="p-4 border-t border-white/[0.08] space-y-3 shrink-0">
         {selectedServer && (
           <div>
             {confirmDeleteServer ? (
               <div className="p-2.5 rounded-lg bg-red-500/10 border border-red-500/30 space-y-2">
                 <div className="text-xs text-red-200">
-                  Xóa toàn bộ thế giới & tệp của &ldquo;{selectedServer.name}&rdquo;?
+                  Xóa toàn bộ thế giới &amp; tệp của &ldquo;{selectedServer.name}&rdquo;?
                 </div>
                 <div className="flex gap-1.5">
                   <button
@@ -503,14 +512,22 @@ export default function App() {
           </div>
         )}
 
-        <button
-          type="button"
-          onClick={handleSignOut}
-          className="w-full h-9 px-3 rounded-lg border border-white/[0.08] hover:bg-white/[0.05] text-xs text-slate-300 flex items-center justify-center gap-1.5 transition-colors"
-        >
-          <LogOut className="w-3.5 h-3.5" />
-          <span>Khóa bảng điều khiển</span>
-        </button>
+        <div className="pt-2 border-t border-white/[0.06] space-y-2">
+          <div className="min-w-0">
+            <div className="text-xs font-medium text-slate-200 truncate">
+              {firebaseUser.displayName || 'Tài khoản Google'}
+            </div>
+            <div className="text-[11px] text-slate-500 truncate">{firebaseUser.email}</div>
+          </div>
+          <button
+            type="button"
+            onClick={() => void handleSignOut()}
+            className="w-full h-9 px-3 rounded-lg border border-white/[0.08] hover:bg-white/[0.05] text-xs text-slate-300 flex items-center justify-center gap-1.5 transition-colors"
+          >
+            <LogOut className="w-3.5 h-3.5" />
+            <span>Đăng xuất Google</span>
+          </button>
+        </div>
       </div>
     </div>
   );
@@ -562,12 +579,16 @@ export default function App() {
                     {STATUS_META[selectedServer.status].label}
                   </span>
                   <span>·</span>
-                  <span className="font-mono tabular-nums">
-                    Bedrock {selectedServer.version}
-                  </span>
+                  <span>{ENGINE_LABEL[selectedServer.engine]}</span>
+                  <span>·</span>
+                  <span className="font-mono tabular-nums">{selectedServer.version}</span>
                   <span className="hidden sm:inline">·</span>
                   <span className="hidden sm:inline font-mono tabular-nums">
-                    UDP {selectedServer.port}
+                    {selectedServer.engine === 'bedrock'
+                      ? `UDP ${selectedServer.port}`
+                      : selectedServer.engine === 'java'
+                      ? `TCP ${selectedServer.port}`
+                      : `TCP ${selectedServer.javaPort ?? 25565} / UDP ${selectedServer.bedrockPort ?? 19132}`}
                   </span>
                 </div>
               )}
@@ -608,9 +629,7 @@ export default function App() {
                   >
                     <Play className="w-3.5 h-3.5" />
                     <span>
-                      {selectedServer.status === 'installing'
-                        ? 'Đang cài đặt...'
-                        : 'Khởi động'}
+                      {selectedServer.status === 'installing' ? 'Đang cài đặt...' : 'Khởi động'}
                     </span>
                   </button>
                 )}
@@ -650,25 +669,27 @@ export default function App() {
                 <Server className="w-6 h-6" />
               </div>
               <h1 className="text-xl font-semibold text-white">
-                Chưa có máy chủ Minecraft Bedrock nào
+                Chưa có máy chủ Minecraft nào
               </h1>
               <p className="mt-2 text-sm text-slate-400 leading-relaxed max-w-lg mx-auto">
-                Tạo máy chủ Bedrock chính chủ trực tiếp trên máy chủ Linux của ứng dụng này. Bạn sẽ có bảng điều khiển console thời gian thực, trình quản lý tệp, cài addon .mcpack/.mcaddon, quản lý người chơi, sao lưu thế giới và file GitHub Actions đi kèm.
+                Tạo máy chủ <strong className="text-slate-200">Bedrock thuần</strong> (Mojang BDS),{' '}
+                <strong className="text-slate-200">Java thuần</strong> (PaperMC) hoặc{' '}
+                <strong className="text-slate-200">Java + Bedrock chơi chung</strong> (PaperMC + GeyserMC + Floodgate) ngay trên máy chủ Linux của ứng dụng này, kèm Playit.gg tích hợp để lấy IP công khai thật.
               </p>
 
               {systemInfo?.releases && (
                 <div className="mt-5 text-xs font-mono text-slate-400 flex flex-wrap items-center justify-center gap-2">
                   <span>
-                    Bản ổn định mới nhất:{' '}
+                    Bedrock:{' '}
                     <strong className="text-slate-200">
-                      {systemInfo.releases.release?.version ?? 'Đang cập nhật'}
+                      {systemInfo.releases.release?.version ?? 'Mới nhất'}
                     </strong>
                   </span>
                   <span>·</span>
                   <span>
-                    Bản Preview:{' '}
+                    PaperMC Java:{' '}
                     <strong className="text-slate-200">
-                      {systemInfo.releases.preview?.version ?? 'Đang cập nhật'}
+                      {systemInfo.releases.paperVersions?.[0] ?? '1.21.11'}
                     </strong>
                   </span>
                 </div>
@@ -681,7 +702,7 @@ export default function App() {
                   className="h-10 px-5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-sm font-medium text-white flex items-center gap-2 transition-colors"
                 >
                   <Plus className="w-4 h-4" />
-                  <span>Tạo máy chủ Bedrock đầu tiên</span>
+                  <span>Tạo máy chủ Minecraft đầu tiên</span>
                 </button>
                 <button
                   type="button"
@@ -700,6 +721,8 @@ export default function App() {
                   server={selectedServer}
                   logs={logs}
                   wsConnected={wsConnected}
+                  playit={playit}
+                  onPlayitUpdated={setPlayit}
                   onClearLogs={() => setLogs([])}
                   onSendCommand={handleSendCommand}
                   onServerUpdated={(updated) =>

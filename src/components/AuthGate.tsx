@@ -1,43 +1,28 @@
 import React, { useState } from 'react';
-import { Lock, ShieldCheck, ArrowRight, AlertCircle } from 'lucide-react';
-import { api, setAuthToken } from '../lib/api';
+import { AlertCircle, ShieldCheck } from 'lucide-react';
+import { signInWithGoogle } from '../lib/firebase';
 
-interface AuthGateProps {
-  configured: boolean;
-  viaEnv: boolean;
-  onAuthenticated: () => void;
-}
-
-export function AuthGate({ configured, viaEnv, onAuthenticated }: AuthGateProps) {
-  const [password, setPassword] = useState('');
-  const [confirmPassword, setConfirmPassword] = useState('');
+export function AuthGate() {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const handleSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const handleGoogleSignIn = async () => {
     setError(null);
-
-    if (!configured) {
-      if (password.length < 6) {
-        setError('Mật khẩu cần ít nhất 6 ký tự.');
-        return;
-      }
-      if (password !== confirmPassword) {
-        setError('Mật khẩu xác nhận chưa khớp.');
-        return;
-      }
-    }
-
     setLoading(true);
     try {
-      const res = configured
-        ? await api.loginAdmin(password)
-        : await api.claimAdmin(password);
-      setAuthToken(res.token);
-      onAuthenticated();
+      await signInWithGoogle();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Đăng nhập thất bại.');
+      const code =
+        typeof err === 'object' && err && 'code' in err ? String((err as { code: unknown }).code) : '';
+      if (code === 'auth/popup-closed-by-user') {
+        setError('Bạn đã đóng cửa sổ đăng nhập Google. Hãy bấm lại để tiếp tục.');
+      } else if (code === 'auth/popup-blocked') {
+        setError('Trình duyệt đang chặn cửa sổ bật lên (popup). Hãy cho phép popup cho trang này rồi thử lại.');
+      } else if (code === 'auth/unauthorized-domain') {
+        setError('Tên miền hiện tại chưa được cấp phép trong Firebase Authentication.');
+      } else {
+        setError(err instanceof Error ? err.message : 'Đăng nhập Google thất bại.');
+      }
     } finally {
       setLoading(false);
     }
@@ -47,90 +32,66 @@ export function AuthGate({ configured, viaEnv, onAuthenticated }: AuthGateProps)
     <div className="min-h-screen bg-[#0B0F14] text-[#E6EDF3] flex items-center justify-center p-6">
       <div className="w-full max-w-md bg-[#121821] border border-white/[0.08] rounded-xl p-8">
         <div className="flex items-center gap-3 mb-6">
-          <div className="w-10 h-10 rounded-lg bg-emerald-600/15 border border-emerald-500/30 flex items-center justify-center text-emerald-400">
-            {configured ? <Lock className="w-5 h-5" /> : <ShieldCheck className="w-5 h-5" />}
-          </div>
+          <svg viewBox="0 0 28 28" className="w-9 h-9 shrink-0" aria-hidden="true">
+            <polygon points="14,2 25,8 14,14 3,8" fill="#22C55E" />
+            <polygon points="3,8 14,14 14,26 3,20" fill="#15803D" />
+            <polygon points="25,8 14,14 14,26 25,20" fill="#166534" />
+          </svg>
           <div>
             <h1 className="text-lg font-semibold tracking-tight text-white">BedrockForge</h1>
             <p className="text-xs text-slate-400">
-              Bảng điều khiển máy chủ Minecraft Bedrock
+              Quản lý máy chủ Minecraft Bedrock &amp; Java
             </p>
           </div>
         </div>
 
         <h2 className="text-xl font-semibold text-white mb-2">
-          {configured ? 'Đăng nhập quản trị' : 'Thiết lập mật khẩu quản trị lần đầu'}
+          Đăng nhập bằng tài khoản Google
         </h2>
         <p className="text-sm text-slate-400 leading-relaxed mb-6">
-          {configured
-            ? viaEnv
-              ? 'Nhập mật khẩu quản trị đã cấu hình trong biến môi trường để điều khiển máy chủ và tệp tin.'
-              : 'Nhập mật khẩu quản trị để mở bảng điều khiển máy chủ Minecraft Bedrock.'
-            : 'Vì bảng điều khiển có quyền chạy máy chủ và sửa tệp tin trực tiếp, hãy đặt một mật khẩu quản trị để bảo vệ phiên làm việc của bạn.'}
+          Không cần nhớ thêm mật khẩu riêng. Đăng nhập một lần bằng Google, hệ thống sẽ tự động lưu phiên làm việc, tách riêng máy chủ theo tài khoản của bạn và đồng bộ sẵn cấu hình lên Firebase.
         </p>
 
-        <form onSubmit={handleSubmit} className="space-y-4">
-          <div>
-            <label htmlFor="admin-pass" className="block text-xs font-medium text-slate-300 mb-1.5">
-              Mật khẩu quản trị
-            </label>
-            <input
-              id="admin-pass"
-              type="password"
-              autoFocus
-              required
-              minLength={configured ? 1 : 6}
-              value={password}
-              onChange={(e) => setPassword(e.target.value)}
-              placeholder={configured ? 'Nhập mật khẩu...' : 'Tối thiểu 6 ký tự...'}
-              className="w-full h-11 px-3.5 rounded-lg bg-[#0B0F14] border border-white/[0.1] text-sm text-white placeholder:text-slate-500 focus:outline-none focus:border-emerald-500 focus:ring-1 focus:ring-emerald-500"
-            />
+        {error && (
+          <div className="mb-4 flex items-start gap-2.5 p-3 rounded-lg bg-red-500/10 border border-red-500/25 text-xs text-red-300">
+            <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-red-400" />
+            <span>{error}</span>
           </div>
+        )}
 
-          {!configured && (
-            <div>
-              <label htmlFor="admin-pass-confirm" className="block text-xs font-medium text-slate-300 mb-1.5">
-                Nhập lại mật khẩu
-              </label>
-              <input
-                id="admin-pass-confirm"
-                type="password"
-                required
-                minLength={6}
-                value={confirmPassword}
-                onChange={(e) => setConfirmPassword(e.target.value)}
-                placeholder="Xác nhận mật khẩu..."
-                className="w-full h-11 px-3.5 rounded-lg bg-[#0B0F14] border border-white/[0.1] text-sm text-white placeholder:text-slate-500 focus:outline-none focus:border-emerald-500 focus:ring-1 focus:ring-emerald-500"
-              />
-            </div>
-          )}
+        <button
+          type="button"
+          disabled={loading}
+          onClick={() => void handleGoogleSignIn()}
+          className="w-full h-11 px-4 rounded-lg bg-white hover:bg-slate-100 disabled:opacity-60 text-slate-900 text-sm font-semibold flex items-center justify-center gap-2.5 transition-colors cursor-pointer"
+        >
+          <svg viewBox="0 0 24 24" className="w-5 h-5 shrink-0" aria-hidden="true">
+            <path
+              fill="#4285F4"
+              d="M23.49 12.27c0-.79-.07-1.54-.2-2.27H12v4.51h6.47a5.53 5.53 0 0 1-2.4 3.63v3.02h3.88c2.27-2.09 3.54-5.17 3.54-8.89z"
+            />
+            <path
+              fill="#34A853"
+              d="M12 24c3.24 0 5.95-1.07 7.94-2.91l-3.88-3.02c-1.07.72-2.45 1.15-4.06 1.15-3.12 0-5.77-2.11-6.72-4.95H1.27v3.12A11.99 11.99 0 0 0 12 24z"
+            />
+            <path
+              fill="#FBBC05"
+              d="M5.28 14.27A7.2 7.2 0 0 1 4.9 12c0-.79.14-1.56.38-2.27V6.61H1.27A11.99 11.99 0 0 0 0 12c0 1.94.46 3.77 1.27 5.39l4.01-3.12z"
+            />
+            <path
+              fill="#EA4335"
+              d="M12 4.78c1.76 0 3.34.61 4.58 1.8l3.44-3.44C17.95 1.19 15.24 0 12 0A11.99 11.99 0 0 0 1.27 6.61l4.01 3.12c.95-2.84 3.6-4.95 6.72-4.95z"
+            />
+          </svg>
+          <span>{loading ? 'Đang mở đăng nhập Google...' : 'Tiếp tục với Google'}</span>
+        </button>
 
-          {error && (
-            <div className="flex items-start gap-2.5 p-3 rounded-lg bg-red-500/10 border border-red-500/25 text-xs text-red-300">
-              <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-red-400" />
-              <span>{error}</span>
-            </div>
-          )}
-
-          <button
-            type="submit"
-            disabled={loading}
-            className="w-full h-11 px-4 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white text-sm font-medium flex items-center justify-center gap-2 transition-colors"
-          >
-            <span>
-              {loading
-                ? 'Đang xử lý...'
-                : configured
-                ? 'Mở bảng điều khiển'
-                : 'Lưu mật khẩu và bắt đầu'}
-            </span>
-            {!loading && <ArrowRight className="w-4 h-4" />}
-          </button>
-        </form>
-
-        <p className="mt-6 pt-5 border-t border-white/[0.06] text-xs text-slate-500 leading-relaxed">
-          Mật khẩu được băm bằng scrypt trên máy chủ; phiên đăng nhập chỉ lưu tạm trong bộ nhớ trình duyệt. Bạn có thể cấu hình cố định qua biến <span className="font-mono text-slate-300">PANEL_ADMIN_PASSWORD</span>.
-        </p>
+        <div className="mt-6 pt-5 border-t border-white/[0.06] flex items-start gap-2.5 text-xs text-slate-400 leading-relaxed">
+          <ShieldCheck className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
+          <span>
+            Mọi yêu cầu điều khiển máy chủ và quản lý tệp đều được xác thực trực tiếp bằng mã chữ ký Google ID Token trên máy chủ.
+          </span>
+        </div>
       </div>
     </div>
   );

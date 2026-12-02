@@ -3,35 +3,43 @@ import type {
   BackupEntry,
   BedrockChannel,
   BedrockReleaseInfo,
+  ConnectionTestResult,
   ConsoleLine,
   FileEntry,
   InstalledPack,
   OnlinePlayer,
   PermissionEntry,
+  PlayitTunnelInfo,
   ScheduledTask,
+  ServerEngine,
   ServerSummary,
 } from '../../server/types';
+import { auth } from './firebase';
 
-let memoryToken: string | null = null;
-
-export function setAuthToken(token: string | null): void {
-  memoryToken = token;
-}
-
-export function getAuthToken(): string | null {
-  return memoryToken;
+export async function getFreshIdToken(forceRefresh = false): Promise<string | null> {
+  const user = auth.currentUser;
+  if (!user) return null;
+  return user.getIdToken(forceRefresh);
 }
 
 export async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
-  const headers = new Headers(init?.headers);
-  if (memoryToken) {
-    headers.set('Authorization', `Bearer ${memoryToken}`);
-  }
-  if (init?.body && !(init.body instanceof FormData) && !headers.has('Content-Type')) {
-    headers.set('Content-Type', 'application/json');
+  const doRequest = async (forceRefresh: boolean) => {
+    const headers = new Headers(init?.headers);
+    const token = await getFreshIdToken(forceRefresh);
+    if (token) {
+      headers.set('Authorization', `Bearer ${token}`);
+    }
+    if (init?.body && !(init.body instanceof FormData) && !headers.has('Content-Type')) {
+      headers.set('Content-Type', 'application/json');
+    }
+    return fetch(url, { ...init, headers });
+  };
+
+  let res = await doRequest(false);
+  if (res.status === 401 && auth.currentUser) {
+    res = await doRequest(true);
   }
 
-  const res = await fetch(url, { ...init, headers });
   const text = await res.text();
   let data: unknown = {};
   if (text) {
@@ -44,7 +52,10 @@ export async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
 
   if (!res.ok) {
     const errMsg =
-      typeof data === 'object' && data && 'error' in data && typeof (data as { error: unknown }).error === 'string'
+      typeof data === 'object' &&
+      data &&
+      'error' in data &&
+      typeof (data as { error: unknown }).error === 'string'
         ? (data as { error: string }).error
         : `Lỗi máy chủ (HTTP ${res.status})`;
     throw new Error(errMsg);
@@ -52,17 +63,18 @@ export async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
   return data as T;
 }
 
-export function getWebSocketUrl(serverId?: string): string {
+export function getWebSocketUrl(token: string, serverId?: string): string {
   const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
   const params = new URLSearchParams();
-  if (memoryToken) params.set('token', memoryToken);
+  if (token) params.set('token', token);
   if (serverId) params.set('serverId', serverId);
   return `${proto}//${window.location.host}/ws?${params.toString()}`;
 }
 
 export async function downloadWithAuth(url: string, fallbackFilename: string): Promise<void> {
+  const token = await getFreshIdToken(false);
   const headers = new Headers();
-  if (memoryToken) headers.set('Authorization', `Bearer ${memoryToken}`);
+  if (token) headers.set('Authorization', `Bearer ${token}`);
   const res = await fetch(url, { headers });
   if (!res.ok) {
     let msg = `Tải xuống thất bại (HTTP ${res.status})`;
@@ -97,38 +109,41 @@ export interface SystemInfo {
   totalMemMb: number;
   usedMemMb: number;
   playitConfigured: boolean;
+  playit: PlayitTunnelInfo;
   releases: BedrockReleaseInfo | null;
 }
 
 export const api = {
-  authStatus: () => apiFetch<{ configured: boolean; viaEnv: boolean }>('/api/auth/status'),
-  claimAdmin: (password: string) =>
-    apiFetch<{ token: string }>('/api/auth/claim', {
-      method: 'POST',
-      body: JSON.stringify({ password }),
-    }),
-  loginAdmin: (password: string) =>
-    apiFetch<{ token: string }>('/api/auth/login', {
-      method: 'POST',
-      body: JSON.stringify({ password }),
-    }),
+  getMe: () =>
+    apiFetch<{ user: { uid: string; email: string; name: string } }>('/api/me'),
   systemInfo: () => apiFetch<SystemInfo>('/api/system'),
   getBedrockWorkflow: () =>
     apiFetch<{ path: string; content: string }>('/api/workflows/bedrock'),
 
+  getPlayit: () => apiFetch<{ playit: PlayitTunnelInfo }>('/api/playit'),
+  startPlayit: () =>
+    apiFetch<{ playit: PlayitTunnelInfo }>('/api/playit/start', { method: 'POST' }),
+  stopPlayit: () =>
+    apiFetch<{ playit: PlayitTunnelInfo }>('/api/playit/stop', { method: 'POST' }),
+
   listServers: () => apiFetch<{ servers: ServerSummary[] }>('/api/servers'),
   getServer: (id: string) =>
-    apiFetch<{ server: ServerSummary; logs: ConsoleLine[] }>(`/api/servers/${encodeURIComponent(id)}`),
+    apiFetch<{ server: ServerSummary; logs: ConsoleLine[] }>(
+      `/api/servers/${encodeURIComponent(id)}`
+    ),
   createServer: (payload: {
     id: string;
     name: string;
+    engine: ServerEngine;
     channel: BedrockChannel;
+    paperVersion?: string;
     gamemode: 'survival' | 'creative' | 'adventure';
     difficulty: 'peaceful' | 'easy' | 'normal' | 'hard';
     maxPlayers: number;
     allowCheats: boolean;
     levelSeed: string;
     port?: number;
+    bedrockPort?: number;
   }) =>
     apiFetch<{ server: ServerSummary }>('/api/servers', {
       method: 'POST',
@@ -163,11 +178,27 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ command }),
     }),
-  updateConnection: (id: string, publicHost: string, publicPort: number | null) =>
+  updateConnection: (
+    id: string,
+    payload: {
+      publicHost: string;
+      publicPort: number | null;
+      publicBedrockHost?: string;
+      publicBedrockPort?: number | null;
+    }
+  ) =>
     apiFetch<{ server: ServerSummary }>(`/api/servers/${encodeURIComponent(id)}/connection`, {
       method: 'PUT',
-      body: JSON.stringify({ publicHost, publicPort }),
+      body: JSON.stringify(payload),
     }),
+  testConnection: (id: string, host: string, port: number) =>
+    apiFetch<{ result: ConnectionTestResult }>(
+      `/api/servers/${encodeURIComponent(id)}/connection/test`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ host, port }),
+      }
+    ),
 
   getProperties: (id: string) =>
     apiFetch<{ properties: Record<string, string> }>(
@@ -234,20 +265,26 @@ export const api = {
       { method: 'DELETE' }
     ),
   extractArchive: (id: string, relPath: string) =>
-    apiFetch<{ extractedCount: number }>(`/api/servers/${encodeURIComponent(id)}/files/extract`, {
-      method: 'POST',
-      body: JSON.stringify({ path: relPath }),
-    }),
+    apiFetch<{ extractedCount: number }>(
+      `/api/servers/${encodeURIComponent(id)}/files/extract`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ path: relPath }),
+      }
+    ),
   uploadFiles: (id: string, targetPath: string, files: FileList | File[]) => {
     const fd = new FormData();
     fd.append('path', targetPath);
     for (const f of Array.from(files)) {
       fd.append('files', f);
     }
-    return apiFetch<{ uploaded: string[] }>(`/api/servers/${encodeURIComponent(id)}/files/upload`, {
-      method: 'POST',
-      body: fd,
-    });
+    return apiFetch<{ uploaded: string[] }>(
+      `/api/servers/${encodeURIComponent(id)}/files/upload`,
+      {
+        method: 'POST',
+        body: fd,
+      }
+    );
   },
   downloadFile: (id: string, relPath: string, name: string) =>
     downloadWithAuth(

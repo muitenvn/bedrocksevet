@@ -1,29 +1,43 @@
-# Workflow chạy máy chủ Minecraft Bedrock Dedicated Server (BDS) trên GitHub Actions
+# Workflow chạy máy chủ Minecraft (Bedrock thuần / Java PaperMC / Java + Bedrock GeyserMC) trên GitHub Actions
 # LƯU Ý QUAN TRỌNG:
 # 1. Mỗi lượt chạy GitHub Actions giới hạn tối đa 6 giờ (nên chọn tối đa 5 giờ để kịp lưu thế giới).
-# 2. Để người chơi kết nối vào cổng UDP 19132 từ bên ngoài, hãy thêm secret PLAYIT_SECRET_KEY (từ playit.gg)
+# 2. Để người chơi kết nối vào từ bên ngoài, hãy thêm secret PLAYIT_SECRET_KEY (từ playit.gg)
 #    trong mục Settings -> Secrets and variables -> Actions của kho GitHub.
 # 3. CẢNH BÁO ĐIỀU KHOẢN: Không nên lạm dụng GitHub Actions miễn phí để treo máy chủ game 24/7 liên tục,
 #    vì có thể vi phạm điều khoản sử dụng (ToS) của GitHub. Chỉ dùng để thử nghiệm hoặc chơi ngắn hạn.
 
-name: Chạy Server Minecraft Bedrock
+name: Chạy Server Minecraft (Bedrock & Java)
 
 on:
   workflow_dispatch:
     inputs:
+      engine:
+        description: 'Chế độ máy chủ'
+        required: true
+        default: 'bedrock'
+        type: choice
+        options:
+          - bedrock
+          - java
+          - java-bedrock
       server_name:
         description: 'Tên máy chủ hiển thị trong Minecraft'
         required: true
         default: 'BedrockForge GitHub Server'
         type: string
       channel:
-        description: 'Kênh phiên bản Minecraft Bedrock'
+        description: 'Kênh phiên bản (áp dụng cho chế độ bedrock)'
         required: true
         default: 'release'
         type: choice
         options:
           - release
           - preview
+      paper_version:
+        description: 'Phiên bản PaperMC (áp dụng cho java hoặc java-bedrock)'
+        required: true
+        default: '1.21.11'
+        type: string
       gamemode:
         description: 'Chế độ chơi mặc định'
         required: true
@@ -49,7 +63,7 @@ on:
         default: '10'
         type: string
       allow_cheats:
-        description: 'Bật lệnh cheat (/gamemode, /tp, /give...)'
+        description: 'Bật lệnh cheat / command blocks'
         required: true
         default: false
         type: boolean
@@ -73,7 +87,7 @@ permissions:
   contents: write
 
 jobs:
-  run-bedrock-server:
+  run-minecraft-server:
     runs-on: ubuntu-latest
     timeout-minutes: 340
 
@@ -84,25 +98,33 @@ jobs:
       - name: Cài đặt thư viện hệ thống cần thiết
         run: |
           sudo apt-get update
-          sudo apt-get install -y curl unzip jq libcurl4 openssl
+          sudo apt-get install -y curl unzip jq libcurl4 openssl zip
+
+      - name: Cài đặt Java 21 (khi chạy Java hoặc Java + Bedrock)
+        if: ${{ inputs.engine == 'java' || inputs.engine == 'java-bedrock' }}
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
 
       - name: Khôi phục thế giới từ nhánh lưu trữ (nếu có)
         continue-on-error: true
         run: |
-          mkdir -p bds_runtime
+          mkdir -p mc_runtime
           if git ls-remote --exit-code --heads origin bedrock-world-data >/dev/null 2>&1; then
             git fetch origin bedrock-world-data --depth=1
-            git archive origin/bedrock-world-data | tar -x -C bds_runtime
+            git archive origin/bedrock-world-data | tar -x -C mc_runtime
             echo "Đã khôi phục dữ liệu thế giới từ nhánh bedrock-world-data."
           else
             echo "Chưa có nhánh bedrock-world-data, sẽ tạo thế giới mới."
           fi
 
-      - name: Tải Minecraft Bedrock Dedicated Server chính chủ từ Mojang
+      - name: Tải Minecraft Bedrock Dedicated Server (chế độ bedrock)
+        if: ${{ inputs.engine == 'bedrock' }}
         env:
           CHANNEL: ${{ inputs.channel }}
         run: |
-          mkdir -p bds_runtime
+          mkdir -p mc_runtime
           DOWNLOAD_TYPE="serverBedrockLinux"
           if [ "$CHANNEL" = "preview" ]; then
             DOWNLOAD_TYPE="serverBedrockPreviewLinux"
@@ -117,18 +139,54 @@ jobs:
             exit 1
           fi
 
-          echo "Đang tải từ: $BDS_URL"
           curl -fSL -A "Mozilla/5.0" "$BDS_URL" -o bedrock-server.zip
-          unzip -o bedrock-server.zip -d bds_runtime \
+          unzip -o bedrock-server.zip -d mc_runtime \
             -x "server.properties" "allowlist.json" "permissions.json" || true
-          if [ ! -f bds_runtime/server.properties ]; then
-            unzip -o bedrock-server.zip "server.properties" "allowlist.json" "permissions.json" -d bds_runtime || true
+          if [ ! -f mc_runtime/server.properties ]; then
+            unzip -o bedrock-server.zip "server.properties" "allowlist.json" "permissions.json" -d mc_runtime || true
           fi
-          chmod +x bds_runtime/bedrock_server
+          chmod +x mc_runtime/bedrock_server
           rm -f bedrock-server.zip
+
+      - name: Tải PaperMC + GeyserMC/Floodgate (chế độ java / java-bedrock)
+        if: ${{ inputs.engine == 'java' || inputs.engine == 'java-bedrock' }}
+        env:
+          ENGINE: ${{ inputs.engine }}
+          PAPER_VERSION: ${{ inputs.paper_version }}
+        run: |
+          mkdir -p mc_runtime/plugins
+          PAPER_URL=$(curl -fsSL -A "BedrockForge-Actions/1.0" \
+            "https://fill.papermc.io/v3/projects/paper/versions/${PAPER_VERSION}/builds/latest" \
+            | jq -r '.downloads["server:default"].url')
+          if [ -z "$PAPER_URL" ] || [ "$PAPER_URL" = "null" ]; then
+            echo "Không tìm thấy bản build PaperMC cho phiên bản ${PAPER_VERSION}."
+            exit 1
+          fi
+          curl -fSL "$PAPER_URL" -o mc_runtime/paper.jar
+          echo "eula=true" > mc_runtime/eula.txt
+
+          if [ "$ENGINE" = "java-bedrock" ]; then
+            curl -fSL "https://download.geysermc.org/v2/projects/geyser/versions/latest/builds/latest/downloads/spigot" \
+              -o mc_runtime/plugins/Geyser-Spigot.jar
+            curl -fSL "https://download.geysermc.org/v2/projects/floodgate/versions/latest/builds/latest/downloads/spigot" \
+              -o mc_runtime/plugins/floodgate-spigot.jar
+            mkdir -p mc_runtime/plugins/Geyser-Spigot
+            cat > mc_runtime/plugins/Geyser-Spigot/config.yml <<'EOF'
+          bedrock:
+            address: 0.0.0.0
+            port: 19132
+            clone-remote-port: false
+          remote:
+            address: auto
+            port: 25565
+            auth-type: floodgate
+          config-version: 4
+          EOF
+          fi
 
       - name: Cập nhật cấu hình server.properties
         env:
+          ENGINE: ${{ inputs.engine }}
           SERVER_NAME: ${{ inputs.server_name }}
           GAMEMODE: ${{ inputs.gamemode }}
           DIFFICULTY: ${{ inputs.difficulty }}
@@ -136,7 +194,8 @@ jobs:
           ALLOW_CHEATS: ${{ inputs.allow_cheats }}
           LEVEL_SEED: ${{ inputs.level_seed }}
         run: |
-          PROP_FILE="bds_runtime/server.properties"
+          PROP_FILE="mc_runtime/server.properties"
+          touch "$PROP_FILE"
           set_prop() {
             local key="$1"
             local val="$2"
@@ -146,17 +205,24 @@ jobs:
               echo "${key}=${val}" >> "$PROP_FILE"
             fi
           }
-          set_prop "server-name" "$SERVER_NAME"
+          if [ "$ENGINE" = "bedrock" ]; then
+            set_prop "server-name" "$SERVER_NAME"
+            set_prop "allow-cheats" "$ALLOW_CHEATS"
+            set_prop "server-port" "19132"
+          else
+            set_prop "motd" "$SERVER_NAME"
+            set_prop "enable-command-block" "$ALLOW_CHEATS"
+            set_prop "server-port" "25565"
+            set_prop "online-mode" "true"
+          fi
           set_prop "gamemode" "$GAMEMODE"
           set_prop "difficulty" "$DIFFICULTY"
           set_prop "max-players" "$MAX_PLAYERS"
-          set_prop "allow-cheats" "$ALLOW_CHEATS"
-          set_prop "server-port" "19132"
           if [ -n "$LEVEL_SEED" ]; then
             set_prop "level-seed" "$LEVEL_SEED"
           fi
 
-      - name: Khởi chạy đường hầm UDP Playit.gg (nếu có PLAYIT_SECRET_KEY)
+      - name: Khởi chạy đường hầm Playit.gg (nếu có PLAYIT_SECRET_KEY)
         if: ${{ secrets.PLAYIT_SECRET_KEY != '' }}
         env:
           PLAYIT_SECRET_KEY: ${{ secrets.PLAYIT_SECRET_KEY }}
@@ -167,8 +233,9 @@ jobs:
           sleep 5
           echo "Playit.gg đã khởi chạy. Hãy xem địa chỉ kết nối trên bảng điều khiển playit.gg của bạn."
 
-      - name: Khởi chạy máy chủ Minecraft Bedrock
+      - name: Khởi chạy máy chủ Minecraft
         env:
+          ENGINE: ${{ inputs.engine }}
           RUN_MINUTES: ${{ inputs.run_minutes }}
         run: |
           MINUTES="${RUN_MINUTES:-120}"
@@ -176,36 +243,40 @@ jobs:
             MINUTES=120
           fi
           RUN_SECONDS=$((MINUTES * 60))
-          echo "Khởi động bedrock_server trong tối đa ${MINUTES} phút..."
+          echo "Khởi động máy chủ ($ENGINE) trong tối đa ${MINUTES} phút..."
 
-          cd bds_runtime
-          mkfifo /tmp/bds_in
-          tail -f /tmp/bds_in | LD_LIBRARY_PATH=. ./bedrock_server &
-          BDS_PID=$!
+          cd mc_runtime
+          mkfifo /tmp/mc_in
+          if [ "$ENGINE" = "bedrock" ]; then
+            tail -f /tmp/mc_in | LD_LIBRARY_PATH=. ./bedrock_server &
+          else
+            tail -f /tmp/mc_in | java -Xms1G -Xmx4G -jar paper.jar --nogui &
+          fi
+          MC_PID=$!
 
           (
             sleep "$RUN_SECONDS"
-            echo "say Server se tu dong tat va luu the gioi sau 30 giay..." > /tmp/bds_in || true
+            echo "say Server se tu dong tat va luu the gioi sau 30 giay..." > /tmp/mc_in || true
             sleep 30
-            echo "stop" > /tmp/bds_in || true
+            echo "stop" > /tmp/mc_in || true
           ) &
           TIMER_PID=$!
 
-          wait "$BDS_PID" || true
+          wait "$MC_PID" || true
           kill "$TIMER_PID" 2>/dev/null || true
-          rm -f /tmp/bds_in
+          rm -f /tmp/mc_in
 
       - name: Đóng gói bản sao lưu thế giới
         if: always()
         run: |
           mkdir -p backup_out
-          cd bds_runtime
-          zip -r ../backup_out/bedrock-world-backup.zip worlds server.properties allowlist.json permissions.json 2>/dev/null || true
+          cd mc_runtime
+          zip -r ../backup_out/minecraft-world-backup.zip worlds world world_nether world_the_end server.properties allowlist.json permissions.json whitelist.json ops.json 2>/dev/null || true
 
       - name: Tải bản sao lưu thế giới lên GitHub Artifacts
         if: ${{ always() && inputs.save_world_artifact }}
         uses: actions/upload-artifact@v4
         with:
-          name: bedrock-world-backup-${{ github.run_number }}
-          path: backup_out/bedrock-world-backup.zip
+          name: minecraft-world-backup-${{ github.run_number }}
+          path: backup_out/minecraft-world-backup.zip
           retention-days: 30

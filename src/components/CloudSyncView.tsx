@@ -186,6 +186,7 @@ export function CloudSyncView({
       const res = await api.createServer({
         id: uniqueId,
         name: profile.name,
+        engine: 'bedrock',
         channel: profile.channel,
         gamemode: profile.gamemode,
         difficulty: profile.difficulty,

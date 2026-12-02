@@ -1,6 +1,8 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import dns from 'node:dns/promises';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import AdmZip from 'adm-zip';
@@ -8,22 +10,28 @@ import type {
   BackupEntry,
   BedrockChannel,
   BedrockReleaseInfo,
+  ConnectionTestResult,
   ConsoleLine,
   OnlinePlayer,
   ScheduledTask,
+  ServerEngine,
   ServerStatus,
   ServerSummary,
 } from './types.ts';
 import {
   BACKUPS_ROOT,
   CACHE_ROOT,
+  JRE_ROOT,
   SERVERS_ROOT,
+  type AuthenticatedUser,
   ensureDataDirectories,
+  isPrivateOrReservedIpv4,
   isValidServerId,
   resolveSafePath,
   resolveServerDir,
   safeExtractZip,
-  validateMojangDownloadUrl,
+  validatePublicHost,
+  validateTrustedDownloadUrl,
 } from './security.ts';
 import {
   ensureDefaultConfigFiles,
@@ -33,18 +41,34 @@ import {
 import { getDirectorySizeBytes } from './fileManager.ts';
 
 const MOJANG_LINKS_API = 'https://net-secondary.web.minecraft-services.net/api/v1.0/download/links';
+const PAPER_PROJECT_API = 'https://fill.papermc.io/v3/projects/paper';
+const GEYSER_SPIGOT_URL =
+  'https://download.geysermc.org/v2/projects/geyser/versions/latest/builds/latest/downloads/spigot';
+const FLOODGATE_SPIGOT_URL =
+  'https://download.geysermc.org/v2/projects/floodgate/versions/latest/builds/latest/downloads/spigot';
+const TEMURIN_21_JRE_URL =
+  'https://api.adoptium.net/v3/binary/latest/21/ga/linux/x64/jre/hotspot/normal/eclipse';
+const DEFAULT_PAPER_VERSIONS = ['1.21.11', '1.21.8', '1.21.4', '1.20.6'];
+
 const META_FILENAME = '.bedrockforge-meta.json';
 const MAX_CONSOLE_LINES = 600;
 
 interface ServerMetaFile {
   id: string;
   name: string;
+  ownerUid?: string;
+  ownerEmail?: string;
+  engine?: ServerEngine;
   channel: BedrockChannel;
   version: string;
   port: number;
   portV6: number;
+  bedrockPort?: number | null;
+  javaPort?: number | null;
   publicHost?: string;
   publicPort?: number | null;
+  publicBedrockHost?: string;
+  publicBedrockPort?: number | null;
   createdAt: string;
   tasks: ScheduledTask[];
 }
@@ -82,13 +106,64 @@ interface RuntimeServerState {
 export interface CreateServerInput {
   id: string;
   name: string;
+  engine: ServerEngine;
   channel: BedrockChannel;
+  paperVersion?: string;
   gamemode: 'survival' | 'creative' | 'adventure';
   difficulty: 'peaceful' | 'easy' | 'normal' | 'hard';
   maxPlayers: number;
   allowCheats: boolean;
   levelSeed?: string;
   port?: number;
+  bedrockPort?: number;
+  ownerUid: string;
+  ownerEmail: string;
+}
+
+async function downloadFileWithProgress(
+  urlString: string,
+  destPath: string,
+  onProgress?: (downloaded: number, total: number) => void
+): Promise<void> {
+  const validated = validateTrustedDownloadUrl(urlString);
+  const res = await fetch(validated.toString(), {
+    headers: { 'User-Agent': 'Mozilla/5.0 (X11; Linux x86_64) BedrockForge/1.0' },
+    redirect: 'follow',
+  });
+  if (!res.ok || !res.body) {
+    throw new Error(`Tải tệp thất bại (HTTP ${res.status}).`);
+  }
+
+  // Verify final redirected URL is also on an allowed host
+  if (res.url) {
+    validateTrustedDownloadUrl(res.url);
+  }
+
+  const totalBytes = Number(res.headers.get('content-length') || 0);
+  fs.mkdirSync(path.dirname(destPath), { recursive: true });
+  const tmpPath = `${destPath}.part`;
+  const fileStream = fs.createWriteStream(tmpPath);
+  const reader = res.body.getReader();
+  let downloaded = 0;
+
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value) {
+        fileStream.write(value);
+        downloaded += value.byteLength;
+        onProgress?.(downloaded, totalBytes);
+      }
+    }
+    await new Promise<void>((resolve, reject) => {
+      fileStream.end((err?: Error | null) => (err ? reject(err) : resolve()));
+    });
+    fs.renameSync(tmpPath, destPath);
+  } catch (err) {
+    fs.rmSync(tmpPath, { force: true });
+    throw err;
+  }
 }
 
 class BedrockServerManager extends EventEmitter {
@@ -96,12 +171,24 @@ class BedrockServerManager extends EventEmitter {
   private releaseCache: BedrockReleaseInfo | null = null;
   private releaseCacheAt = 0;
   private metricsTimer: NodeJS.Timeout | null = null;
+  private jreInstallPromise: Promise<string> | null = null;
 
   constructor() {
     super();
     ensureDataDirectories();
     this.loadExistingServers();
     this.startMetricsLoop();
+  }
+
+  private getEngine(meta: ServerMetaFile): ServerEngine {
+    return meta.engine === 'java' || meta.engine === 'java-bedrock' ? meta.engine : 'bedrock';
+  }
+
+  private hasInstalledCore(dir: string, engine: ServerEngine): boolean {
+    if (engine === 'bedrock') {
+      return fs.existsSync(path.join(dir, 'bedrock_server'));
+    }
+    return fs.existsSync(path.join(dir, 'paper.jar'));
   }
 
   private loadExistingServers(): void {
@@ -113,16 +200,17 @@ class BedrockServerManager extends EventEmitter {
       if (!fs.existsSync(metaPath)) continue;
       try {
         const meta = JSON.parse(fs.readFileSync(metaPath, 'utf8')) as ServerMetaFile;
+        const engine = this.getEngine(meta);
+        const ready = this.hasInstalledCore(dir, engine);
         const state: RuntimeServerState = {
           meta: {
             ...meta,
+            engine,
             tasks: Array.isArray(meta.tasks) ? meta.tasks : [],
           },
           status: 'stopped',
-          installProgress: fs.existsSync(path.join(dir, 'bedrock_server')) ? 100 : 0,
-          installMessage: fs.existsSync(path.join(dir, 'bedrock_server'))
-            ? 'Sẵn sàng khởi động'
-            : 'Chưa cài đặt tệp thực thi',
+          installProgress: ready ? 100 : 0,
+          installMessage: ready ? 'Sẵn sàng khởi động' : 'Chưa cài đặt lõi máy chủ',
           startedAt: null,
           process: null,
           logs: [],
@@ -148,6 +236,22 @@ class BedrockServerManager extends EventEmitter {
     fs.writeFileSync(path.join(dir, META_FILENAME), JSON.stringify(state.meta, null, 2), 'utf8');
   }
 
+  public canUserAccess(id: string, user: AuthenticatedUser): boolean {
+    const state = this.servers.get(id);
+    if (!state) return false;
+    if (user.isBootstrapOwner) return true;
+    if (!state.meta.ownerUid) return false;
+    return state.meta.ownerUid === user.uid;
+  }
+
+  public assertUserAccess(id: string, user: AuthenticatedUser): RuntimeServerState {
+    const state = this.requireState(id);
+    if (!this.canUserAccess(id, user)) {
+      throw new Error('Bạn không có quyền quản lý máy chủ này.');
+    }
+    return state;
+  }
+
   private appendLog(
     state: RuntimeServerState,
     text: string,
@@ -158,7 +262,7 @@ class BedrockServerManager extends EventEmitter {
 
     let inferredLevel = level;
     if (level === 'info') {
-      if (/\[?ERROR\]?/i.test(clean) || /failed/i.test(clean)) {
+      if (/\[?ERROR\]?|STDERR|Exception/i.test(clean) || /failed to bind/i.test(clean)) {
         inferredLevel = 'error';
       } else if (/\[?WARN/i.test(clean)) {
         inferredLevel = 'warn';
@@ -189,16 +293,34 @@ class BedrockServerManager extends EventEmitter {
     const props = fs.existsSync(path.join(dir, 'server.properties'))
       ? readServerProperties(dir)
       : {};
+    const engine = this.getEngine(state.meta);
+    const primaryPort = Number(props['server-port']) || state.meta.port;
+    const bedrockPort =
+      engine === 'bedrock'
+        ? primaryPort
+        : engine === 'java-bedrock'
+        ? state.meta.bedrockPort ?? 19132
+        : null;
+    const javaPort = engine === 'java' || engine === 'java-bedrock' ? primaryPort : null;
 
     return {
       id: state.meta.id,
-      name: props['server-name'] || state.meta.name,
+      name:
+        (engine === 'bedrock' ? props['server-name'] : props['motd']) || state.meta.name,
+      ownerUid: state.meta.ownerUid || '',
+      ownerEmail: state.meta.ownerEmail || '',
+      engine,
       channel: state.meta.channel,
       version: state.meta.version,
-      port: Number(props['server-port']) || state.meta.port,
+      port: primaryPort,
       portV6: Number(props['server-portv6']) || state.meta.portV6,
+      bedrockPort,
+      javaPort,
       publicHost: state.meta.publicHost || '',
       publicPort: typeof state.meta.publicPort === 'number' ? state.meta.publicPort : null,
+      publicBedrockHost: state.meta.publicBedrockHost || '',
+      publicBedrockPort:
+        typeof state.meta.publicBedrockPort === 'number' ? state.meta.publicBedrockPort : null,
       localIp: detectHostLocalIp(),
       status: state.status,
       installProgress: state.installProgress,
@@ -213,50 +335,24 @@ class BedrockServerManager extends EventEmitter {
       maxPlayers: Number(props['max-players']) || 10,
       gamemode: props['gamemode'] || 'survival',
       difficulty: props['difficulty'] || 'normal',
-      levelName: props['level-name'] || 'Bedrock level',
+      levelName: props['level-name'] || (engine === 'bedrock' ? 'Bedrock level' : 'world'),
       tasks: [...state.meta.tasks],
     };
   }
 
-  public updateConnectionAddress(
-    id: string,
-    publicHost: string,
-    publicPort: number | null
-  ): ServerSummary {
-    const state = this.requireState(id);
-    const cleanedHost = publicHost.trim().slice(0, 128);
-    if (cleanedHost && !/^[a-zA-Z0-9.:_-]+$/.test(cleanedHost)) {
-      throw new Error('Địa chỉ IP hoặc tên miền chứa ký tự không hợp lệ.');
-    }
-    let cleanedPort: number | null = null;
-    if (publicPort !== null && publicPort !== undefined && !Number.isNaN(publicPort)) {
-      const p = Math.floor(Number(publicPort));
-      if (p < 1 || p > 65535) {
-        throw new Error('Số cổng (Port) phải nằm trong khoảng 1–65535.');
-      }
-      cleanedPort = p;
-    }
-    state.meta.publicHost = cleanedHost;
-    state.meta.publicPort = cleanedPort;
-    this.saveMeta(state);
-    this.emitState(state);
-    return this.toSummary(state);
-  }
-
-  public listServers(): ServerSummary[] {
+  public listServersForUser(user: AuthenticatedUser): ServerSummary[] {
     return Array.from(this.servers.values())
+      .filter((s) => this.canUserAccess(s.meta.id, user))
       .map((s) => this.toSummary(s))
       .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
   }
 
   public getServerSummary(id: string): ServerSummary {
-    const state = this.requireState(id);
-    return this.toSummary(state);
+    return this.toSummary(this.requireState(id));
   }
 
   public getConsoleLogs(id: string): ConsoleLine[] {
-    const state = this.requireState(id);
-    return [...state.logs];
+    return [...this.requireState(id).logs];
   }
 
   private requireState(id: string): RuntimeServerState {
@@ -270,7 +366,170 @@ class BedrockServerManager extends EventEmitter {
     return state;
   }
 
-  // --- Mojang Official Bedrock Dedicated Server Links ---
+  // --- Connection Address Validation & Real DNS Reachability Test ---
+
+  public updateConnectionAddress(
+    id: string,
+    input: {
+      publicHost: string;
+      publicPort: number | null;
+      publicBedrockHost?: string;
+      publicBedrockPort?: number | null;
+    }
+  ): ServerSummary {
+    const state = this.requireState(id);
+    const cleanedHost = validatePublicHost(input.publicHost || '');
+    const cleanedBedrockHost = validatePublicHost(input.publicBedrockHost || '');
+
+    const parsePort = (raw: number | null | undefined): number | null => {
+      if (raw === null || raw === undefined || Number.isNaN(raw)) return null;
+      const p = Math.floor(Number(raw));
+      if (p < 1 || p > 65535) {
+        throw new Error('Số cổng (Port) phải nằm trong khoảng 1–65535.');
+      }
+      return p;
+    };
+
+    state.meta.publicHost = cleanedHost;
+    state.meta.publicPort = parsePort(input.publicPort);
+    if (input.publicBedrockHost !== undefined) {
+      state.meta.publicBedrockHost = cleanedBedrockHost;
+    }
+    if (input.publicBedrockPort !== undefined) {
+      state.meta.publicBedrockPort = parsePort(input.publicBedrockPort);
+    }
+
+    this.saveMeta(state);
+    this.emitState(state);
+    return this.toSummary(state);
+  }
+
+  public async testConnectionAddress(
+    id: string,
+    rawHost: string,
+    rawPort: number
+  ): Promise<ConnectionTestResult> {
+    const state = this.requireState(id);
+    const serverProcessRunning = state.status === 'running' || state.status === 'starting';
+    const port = Math.max(1, Math.min(65535, Math.floor(Number(rawPort) || state.meta.port)));
+    const trimmed = rawHost.trim().toLowerCase();
+
+    if (!trimmed) {
+      return {
+        host: '',
+        port,
+        dnsResolved: false,
+        resolvedIp: null,
+        isPrivateIp: false,
+        isHttpOnlyPlatform: false,
+        serverProcessRunning,
+        verdict: 'error',
+        message:
+          'Bạn chưa có IP/tên miền công khai. Hãy bấm "Bật Playit.gg lấy IP thật" hoặc nhập IP VPS để Minecraft có thể vào được.',
+      };
+    }
+
+    if (trimmed.endsWith('.run.app')) {
+      return {
+        host: trimmed,
+        port,
+        dnsResolved: true,
+        resolvedIp: null,
+        isPrivateIp: false,
+        isHttpOnlyPlatform: true,
+        serverProcessRunning,
+        verdict: 'error',
+        message:
+          'Địa chỉ .run.app chỉ mở cổng web (HTTPS), không cho kết nối Minecraft TCP/UDP. Hãy bấm "Bật Playit.gg lấy IP thật" ngay bên dưới!',
+      };
+    }
+
+    let validatedHost: string;
+    try {
+      validatedHost = validatePublicHost(trimmed);
+    } catch (err) {
+      return {
+        host: trimmed,
+        port,
+        dnsResolved: false,
+        resolvedIp: null,
+        isPrivateIp: false,
+        isHttpOnlyPlatform: false,
+        serverProcessRunning,
+        verdict: 'error',
+        message: err instanceof Error ? err.message : 'Địa chỉ máy chủ không hợp lệ.',
+      };
+    }
+
+    let resolvedIp: string | null = null;
+    let dnsResolved = false;
+
+    if (net.isIPv4(validatedHost)) {
+      resolvedIp = validatedHost;
+      dnsResolved = true;
+    } else {
+      try {
+        const lookup = await dns.lookup(validatedHost, { family: 4 });
+        resolvedIp = lookup.address;
+        dnsResolved = true;
+      } catch {
+        return {
+          host: validatedHost,
+          port,
+          dnsResolved: false,
+          resolvedIp: null,
+          isPrivateIp: false,
+          isHttpOnlyPlatform: false,
+          serverProcessRunning,
+          verdict: 'error',
+          message: `Tên miền "${validatedHost}" không trỏ tới bất kỳ IP nào trên Internet (DNS không tìm thấy). Minecraft chắc chắn sẽ không vào được địa chỉ này.`,
+        };
+      }
+    }
+
+    const isPrivateIp = resolvedIp ? isPrivateOrReservedIpv4(resolvedIp) : false;
+    if (isPrivateIp) {
+      return {
+        host: validatedHost,
+        port,
+        dnsResolved: true,
+        resolvedIp,
+        isPrivateIp: true,
+        isHttpOnlyPlatform: false,
+        serverProcessRunning,
+        verdict: 'warning',
+        message: `Tên miền trỏ về IP nội bộ (${resolvedIp}). Chỉ máy trong cùng mạng LAN mới vào được.`,
+      };
+    }
+
+    if (!serverProcessRunning) {
+      return {
+        host: validatedHost,
+        port,
+        dnsResolved: true,
+        resolvedIp,
+        isPrivateIp: false,
+        isHttpOnlyPlatform: false,
+        serverProcessRunning: false,
+        verdict: 'warning',
+        message: `Địa chỉ hợp lệ (trỏ về ${resolvedIp}:${port}), nhưng máy chủ Minecraft đang TẮT. Hãy nhấn "Khởi động" ở góc trên để mở phòng.`,
+      };
+    }
+
+    return {
+      host: validatedHost,
+      port,
+      dnsResolved: true,
+      resolvedIp,
+      isPrivateIp: false,
+      isHttpOnlyPlatform: false,
+      serverProcessRunning: true,
+      verdict: 'ready',
+      message: `Địa chỉ DNS hợp lệ (${resolvedIp}:${port}) và tiến trình máy chủ đang chạy. Đảm bảo đường hầm Playit.gg đang bật để người chơi vào được.`,
+    };
+  }
+
+  // --- Mojang BDS + PaperMC Releases ---
 
   public async fetchLatestReleases(forceRefresh = false): Promise<BedrockReleaseInfo> {
     const now = Date.now();
@@ -278,35 +537,60 @@ class BedrockServerManager extends EventEmitter {
       return this.releaseCache;
     }
 
-    const res = await fetch(MOJANG_LINKS_API, {
-      headers: {
-        'User-Agent': 'BedrockForge-Panel/1.0 (Linux)',
-        Accept: 'application/json',
-      },
-    });
-    if (!res.ok) {
-      throw new Error(`Không thể kết nối máy chủ Mojang (HTTP ${res.status}).`);
+    let release: BedrockReleaseInfo['release'] = null;
+    let preview: BedrockReleaseInfo['preview'] = null;
+    let paperVersions = [...DEFAULT_PAPER_VERSIONS];
+
+    try {
+      const res = await fetch(MOJANG_LINKS_API, {
+        headers: {
+          'User-Agent': 'BedrockForge-Panel/1.0 (Linux)',
+          Accept: 'application/json',
+        },
+      });
+      if (res.ok) {
+        const data = (await res.json()) as {
+          result?: { links?: Array<{ downloadType: string; downloadUrl: string }> };
+        };
+        const links = data?.result?.links ?? [];
+        const parseEntry = (type: string) => {
+          const found = links.find((l) => l.downloadType === type);
+          if (!found?.downloadUrl) return null;
+          validateTrustedDownloadUrl(found.downloadUrl);
+          const match = found.downloadUrl.match(/bedrock-server-([0-9.]+)\.zip/i);
+          return {
+            version: match ? match[1] : 'latest',
+            url: found.downloadUrl,
+          };
+        };
+        release = parseEntry('serverBedrockLinux');
+        preview = parseEntry('serverBedrockPreviewLinux');
+      }
+    } catch {
+      // keep nulls if Mojang temporarily unavailable
     }
 
-    const data = (await res.json()) as {
-      result?: { links?: Array<{ downloadType: string; downloadUrl: string }> };
-    };
-    const links = data?.result?.links ?? [];
-
-    const parseEntry = (type: string) => {
-      const found = links.find((l) => l.downloadType === type);
-      if (!found?.downloadUrl) return null;
-      validateMojangDownloadUrl(found.downloadUrl);
-      const match = found.downloadUrl.match(/bedrock-server-([0-9.]+)\.zip/i);
-      return {
-        version: match ? match[1] : 'latest',
-        url: found.downloadUrl,
-      };
-    };
+    try {
+      const pRes = await fetch(PAPER_PROJECT_API, {
+        headers: { 'User-Agent': 'BedrockForge/1.0', Accept: 'application/json' },
+      });
+      if (pRes.ok) {
+        const pData = (await pRes.json()) as { versions?: Record<string, string[]> };
+        const v121 = (pData.versions?.['1.21'] || []).filter((v) => !v.includes('-'));
+        const v120 = (pData.versions?.['1.20'] || []).filter((v) => !v.includes('-'));
+        const combined = [...v121.slice(0, 6), ...v120.slice(0, 2)];
+        if (combined.length > 0) {
+          paperVersions = combined;
+        }
+      }
+    } catch {
+      // fallback to DEFAULT_PAPER_VERSIONS
+    }
 
     const info: BedrockReleaseInfo = {
-      release: parseEntry('serverBedrockLinux'),
-      preview: parseEntry('serverBedrockPreviewLinux'),
+      release,
+      preview,
+      paperVersions,
       fetchedAt: new Date().toISOString(),
     };
 
@@ -315,10 +599,26 @@ class BedrockServerManager extends EventEmitter {
     return info;
   }
 
-  private pickNextAvailablePort(): number {
+  private pickNextAvailablePort(engine: ServerEngine): number {
     const used = new Set<number>();
     for (const s of this.servers.values()) {
       used.add(s.meta.port);
+      if (s.meta.bedrockPort) used.add(s.meta.bedrockPort);
+      if (s.meta.javaPort) used.add(s.meta.javaPort);
+    }
+    let port = engine === 'bedrock' ? 19132 : 25565;
+    const step = engine === 'bedrock' ? 2 : 1;
+    while (used.has(port) && port < 65000) {
+      port += step;
+    }
+    return port;
+  }
+
+  private pickNextBedrockPort(): number {
+    const used = new Set<number>();
+    for (const s of this.servers.values()) {
+      used.add(s.meta.port);
+      if (s.meta.bedrockPort) used.add(s.meta.bedrockPort);
     }
     let port = 19132;
     while (used.has(port) && port < 19232) {
@@ -326,6 +626,87 @@ class BedrockServerManager extends EventEmitter {
     }
     return port;
   }
+
+  // --- Portable Eclipse Temurin JRE 21 Runtime Installer ---
+
+  private findInstalledJavaBinary(): string | null {
+    const jreDir = path.join(JRE_ROOT, 'temurin-21');
+    if (!fs.existsSync(jreDir)) return null;
+    // Direct or 1-level nested directory (jdk-21.x-jre/bin/java)
+    const direct = path.join(jreDir, 'bin', 'java');
+    if (fs.existsSync(direct)) return direct;
+    for (const entry of fs.readdirSync(jreDir, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue;
+      const nested = path.join(jreDir, entry.name, 'bin', 'java');
+      if (fs.existsSync(nested)) return nested;
+    }
+    return null;
+  }
+
+  private async ensureJava21Runtime(state: RuntimeServerState): Promise<string> {
+    const existing = this.findInstalledJavaBinary();
+    if (existing) return existing;
+
+    if (this.jreInstallPromise) {
+      this.appendLog(state, 'Đang chờ tiến trình tải Java 21 Runtime hoàn tất...', 'system');
+      return this.jreInstallPromise;
+    }
+
+    this.jreInstallPromise = (async () => {
+      const jreDir = path.join(JRE_ROOT, 'temurin-21');
+      const tarPath = path.join(CACHE_ROOT, 'temurin-21-jre.tar.gz');
+      fs.mkdirSync(jreDir, { recursive: true });
+
+      state.installProgress = 12;
+      state.installMessage = 'Đang tải Java 21 Runtime (Eclipse Temurin) cho máy chủ Java...';
+      this.appendLog(state, 'Máy chủ chưa có Java — đang tự tải Temurin JRE 21...', 'system');
+      this.emitState(state);
+
+      let lastPct = 12;
+      await downloadFileWithProgress(TEMURIN_21_JRE_URL, tarPath, (done, total) => {
+        if (total > 0) {
+          const pct = Math.min(40, 12 + Math.floor((done / total) * 28));
+          if (pct >= lastPct + 4) {
+            lastPct = pct;
+            state.installProgress = pct;
+            state.installMessage = `Đang tải Java 21 Runtime (${(done / 1048576).toFixed(1)} / ${(total / 1048576).toFixed(1)} MB)...`;
+            this.emitState(state);
+          }
+        }
+      });
+
+      state.installProgress = 44;
+      state.installMessage = 'Đang giải nén Java 21 Runtime...';
+      this.emitState(state);
+
+      await new Promise<void>((resolve, reject) => {
+        const tarProc = spawn('tar', ['-xzf', tarPath, '-C', jreDir], { shell: false });
+        tarProc.on('error', reject);
+        tarProc.on('exit', (code) => {
+          if (code === 0) resolve();
+          else reject(new Error(`Giải nén Java 21 thất bại (mã thoát ${code}).`));
+        });
+      });
+
+      fs.rmSync(tarPath, { force: true });
+
+      const javaBin = this.findInstalledJavaBinary();
+      if (!javaBin) {
+        throw new Error('Không tìm thấy tệp thực thi bin/java sau khi giải nén Temurin JRE 21.');
+      }
+      fs.chmodSync(javaBin, 0o755);
+      this.appendLog(state, 'Đã cài đặt xong Java 21 Runtime (Eclipse Temurin).', 'system');
+      return javaBin;
+    })();
+
+    try {
+      return await this.jreInstallPromise;
+    } finally {
+      this.jreInstallPromise = null;
+    }
+  }
+
+  // --- Server Creation ---
 
   public async createServer(input: CreateServerInput): Promise<ServerSummary> {
     const id = input.id.trim().toLowerCase();
@@ -336,24 +717,41 @@ class BedrockServerManager extends EventEmitter {
       throw new Error(`Máy chủ với mã "${id}" đã tồn tại.`);
     }
 
+    const engine: ServerEngine =
+      input.engine === 'java' || input.engine === 'java-bedrock' ? input.engine : 'bedrock';
     const name = (input.name || id).trim().slice(0, 64);
     const channel: BedrockChannel = input.channel === 'preview' ? 'preview' : 'release';
     const port =
       input.port && input.port >= 1024 && input.port <= 65530
         ? Math.floor(input.port)
-        : this.pickNextAvailablePort();
+        : this.pickNextAvailablePort(engine);
     const portV6 = port + 1;
+    const bedrockPort =
+      engine === 'bedrock'
+        ? port
+        : engine === 'java-bedrock'
+        ? input.bedrockPort && input.bedrockPort >= 1024 && input.bedrockPort <= 65530
+          ? Math.floor(input.bedrockPort)
+          : this.pickNextBedrockPort()
+        : null;
+    const javaPort = engine === 'java' || engine === 'java-bedrock' ? port : null;
 
     const dir = resolveServerDir(id);
     fs.mkdirSync(dir, { recursive: true });
 
+    const paperVer = (input.paperVersion || '1.21.11').replace(/[^0-9a-zA-Z.-]/g, '').slice(0, 24);
     const meta: ServerMetaFile = {
       id,
       name,
+      ownerUid: input.ownerUid,
+      ownerEmail: input.ownerEmail,
+      engine,
       channel,
-      version: 'Đang tải...',
+      version: engine === 'bedrock' ? 'Đang tải...' : `Paper ${paperVer}`,
       port,
       portV6,
+      bedrockPort,
+      javaPort,
       createdAt: new Date().toISOString(),
       tasks: [],
     };
@@ -362,7 +760,12 @@ class BedrockServerManager extends EventEmitter {
       meta,
       status: 'installing',
       installProgress: 5,
-      installMessage: 'Đang lấy liên kết tải bản Bedrock chính chủ từ Mojang...',
+      installMessage:
+        engine === 'bedrock'
+          ? 'Đang lấy liên kết tải bản Bedrock chính chủ từ Mojang...'
+          : engine === 'java-bedrock'
+          ? `Đang chuẩn bị PaperMC ${paperVer} + GeyserMC + Floodgate...`
+          : `Đang chuẩn bị máy chủ Java PaperMC ${paperVer}...`,
       startedAt: null,
       process: null,
       logs: [],
@@ -377,11 +780,20 @@ class BedrockServerManager extends EventEmitter {
 
     this.servers.set(id, state);
     this.saveMeta(state);
-    this.appendLog(state, `Khởi tạo máy chủ "${name}" (ID: ${id}, kênh: ${channel})...`, 'system');
+    this.appendLog(
+      state,
+      `Khởi tạo máy chủ "${name}" (ID: ${id}, chế độ: ${
+        engine === 'bedrock'
+          ? 'Bedrock thuần'
+          : engine === 'java-bedrock'
+          ? 'Java + Bedrock chơi chung'
+          : 'Java thuần (PaperMC)'
+      })...`,
+      'system'
+    );
     this.emitState(state);
 
-    // Run installation asynchronously so UI receives real-time progress over WebSocket
-    void this.installBedrockBinary(state, {
+    const initOpts = {
       name,
       gamemode: input.gamemode,
       difficulty: input.difficulty,
@@ -390,7 +802,15 @@ class BedrockServerManager extends EventEmitter {
       levelSeed: (input.levelSeed || '').trim().slice(0, 64),
       port,
       portV6,
-    });
+      bedrockPort: bedrockPort ?? 19132,
+      paperVersion: paperVer,
+    };
+
+    if (engine === 'bedrock') {
+      void this.installBedrockBinary(state, initOpts);
+    } else {
+      void this.installJavaPaperServer(state, initOpts);
+    }
 
     return this.toSummary(state);
   }
@@ -416,62 +836,29 @@ class BedrockServerManager extends EventEmitter {
         throw new Error(`Không tìm thấy gói Bedrock Linux cho kênh ${state.meta.channel}.`);
       }
 
-      const validatedUrl = validateMojangDownloadUrl(target.url);
       state.meta.version = target.version;
       this.saveMeta(state);
 
-      const cacheFileName = `bedrock-${state.meta.channel}-${target.version}.zip`;
+      const cacheFileName = `bedrock-${state.meta.channel}-${target.version}-${Date.now()}.zip`;
       const cacheZipPath = path.join(CACHE_ROOT, cacheFileName);
 
-      if (fs.existsSync(cacheZipPath) && fs.statSync(cacheZipPath).size > 5 * 1024 * 1024) {
-        state.installProgress = 65;
-        state.installMessage = `Dùng gói cài đặt Bedrock ${target.version} đã lưu sẵn trên máy chủ...`;
-        this.appendLog(state, `Sử dụng bản cache Mojang BDS ${target.version}.`, 'system');
-        this.emitState(state);
-      } else {
-        state.installProgress = 12;
-        state.installMessage = `Đang tải Minecraft Bedrock Dedicated Server ${target.version}...`;
-        this.appendLog(state, `Đang tải bản chính chủ Mojang BDS ${target.version}...`, 'system');
-        this.emitState(state);
+      state.installProgress = 12;
+      state.installMessage = `Đang tải Minecraft Bedrock Dedicated Server ${target.version}...`;
+      this.appendLog(state, `Đang tải bản chính chủ Mojang BDS ${target.version}...`, 'system');
+      this.emitState(state);
 
-        const response = await fetch(validatedUrl.toString(), {
-          headers: { 'User-Agent': 'Mozilla/5.0 (X11; Linux x86_64) BedrockForge/1.0' },
-        });
-        if (!response.ok || !response.body) {
-          throw new Error(`Tải gói cài đặt thất bại (HTTP ${response.status}).`);
-        }
-
-        const totalBytes = Number(response.headers.get('content-length') || 0);
-        const tmpZipPath = `${cacheZipPath}.part`;
-        const fileStream = fs.createWriteStream(tmpZipPath);
-        const reader = response.body.getReader();
-        let downloaded = 0;
-        let lastBroadcastPct = 12;
-
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          if (value) {
-            fileStream.write(value);
-            downloaded += value.byteLength;
-            if (totalBytes > 0) {
-              const pct = Math.min(72, 12 + Math.floor((downloaded / totalBytes) * 60));
-              if (pct >= lastBroadcastPct + 5) {
-                lastBroadcastPct = pct;
-                state.installProgress = pct;
-                const mbDone = (downloaded / (1024 * 1024)).toFixed(1);
-                const mbTotal = (totalBytes / (1024 * 1024)).toFixed(1);
-                state.installMessage = `Đang tải BDS ${target.version} (${mbDone} / ${mbTotal} MB)...`;
-                this.emitState(state);
-              }
-            }
+      let lastPct = 12;
+      await downloadFileWithProgress(target.url, cacheZipPath, (done, total) => {
+        if (total > 0) {
+          const pct = Math.min(72, 12 + Math.floor((done / total) * 60));
+          if (pct >= lastPct + 5) {
+            lastPct = pct;
+            state.installProgress = pct;
+            state.installMessage = `Đang tải BDS ${target.version} (${(done / 1048576).toFixed(1)} / ${(total / 1048576).toFixed(1)} MB)...`;
+            this.emitState(state);
           }
         }
-        await new Promise<void>((resolve, reject) => {
-          fileStream.end((err?: Error | null) => (err ? reject(err) : resolve()));
-        });
-        fs.renameSync(tmpZipPath, cacheZipPath);
-      }
+      });
 
       state.installProgress = 78;
       state.installMessage = 'Đang giải nén tệp máy chủ Bedrock...';
@@ -481,7 +868,6 @@ class BedrockServerManager extends EventEmitter {
       safeExtractZip(cacheZipPath, dir, {
         skipExistingFiles: new Set(['server.properties', 'allowlist.json', 'permissions.json']),
       });
-      // Remove downloaded archive after extraction to keep disk usage low
       fs.rmSync(cacheZipPath, { force: true });
 
       const binaryPath = path.join(dir, 'bedrock_server');
@@ -523,16 +909,190 @@ class BedrockServerManager extends EventEmitter {
     }
   }
 
+  private async installJavaPaperServer(
+    state: RuntimeServerState,
+    initialProps?: {
+      name: string;
+      gamemode: string;
+      difficulty: string;
+      maxPlayers: number;
+      allowCheats: boolean;
+      levelSeed: string;
+      port: number;
+      bedrockPort: number;
+      paperVersion: string;
+    }
+  ): Promise<void> {
+    const dir = resolveServerDir(state.meta.id);
+    const engine = this.getEngine(state.meta);
+    const version =
+      initialProps?.paperVersion ||
+      state.meta.version.replace(/^Paper\s+/i, '').trim() ||
+      '1.21.11';
+
+    try {
+      // 1. Ensure portable Java 21 JRE is available
+      await this.ensureJava21Runtime(state);
+
+      // 2. Fetch latest PaperMC build for the requested version
+      state.installProgress = 48;
+      state.installMessage = `Đang tìm bản PaperMC ${version} mới nhất...`;
+      this.appendLog(state, `Đang truy vấn PaperMC ${version}...`, 'system');
+      this.emitState(state);
+
+      const buildInfoUrl = `${PAPER_PROJECT_API}/versions/${encodeURIComponent(version)}/builds/latest`;
+      validateTrustedDownloadUrl(buildInfoUrl);
+      const buildRes = await fetch(buildInfoUrl, {
+        headers: { 'User-Agent': 'BedrockForge/1.0', Accept: 'application/json' },
+      });
+      if (!buildRes.ok) {
+        throw new Error(`Không tìm thấy bản dựng PaperMC ${version} (HTTP ${buildRes.status}).`);
+      }
+      const buildData = (await buildRes.json()) as {
+        id?: number;
+        downloads?: { 'server:default'?: { url?: string; name?: string } };
+      };
+      const jarUrl = buildData?.downloads?.['server:default']?.url;
+      if (!jarUrl) {
+        throw new Error('Không tìm thấy liên kết tải paper.jar từ PaperMC.');
+      }
+
+      // 3. Download paper.jar
+      const paperJarPath = path.join(dir, 'paper.jar');
+      state.installProgress = 52;
+      state.installMessage = `Đang tải PaperMC ${version} (build #${buildData.id ?? 'latest'})...`;
+      this.emitState(state);
+
+      let lastPct = 52;
+      await downloadFileWithProgress(jarUrl, paperJarPath, (done, total) => {
+        if (total > 0) {
+          const pct = Math.min(72, 52 + Math.floor((done / total) * 20));
+          if (pct >= lastPct + 4) {
+            lastPct = pct;
+            state.installProgress = pct;
+            state.installMessage = `Đang tải PaperMC ${version} (${(done / 1048576).toFixed(1)} / ${(total / 1048576).toFixed(1)} MB)...`;
+            this.emitState(state);
+          }
+        }
+      });
+
+      // 4. If Java + Bedrock mode: install Geyser-Spigot + Floodgate-Spigot
+      const pluginsDir = path.join(dir, 'plugins');
+      fs.mkdirSync(pluginsDir, { recursive: true });
+
+      if (engine === 'java-bedrock') {
+        state.installProgress = 75;
+        state.installMessage = 'Đang tải plugin GeyserMC (cầu nối Bedrock → Java)...';
+        this.appendLog(state, 'Đang cài đặt Geyser-Spigot.jar để cho phép Bedrock vào chung...', 'system');
+        this.emitState(state);
+
+        await downloadFileWithProgress(
+          GEYSER_SPIGOT_URL,
+          path.join(pluginsDir, 'Geyser-Spigot.jar')
+        );
+
+        state.installProgress = 88;
+        state.installMessage = 'Đang tải plugin Floodgate (Bedrock vào không cần tài khoản Java)...';
+        this.appendLog(state, 'Đang cài đặt floodgate-spigot.jar...', 'system');
+        this.emitState(state);
+
+        await downloadFileWithProgress(
+          FLOODGATE_SPIGOT_URL,
+          path.join(pluginsDir, 'floodgate-spigot.jar')
+        );
+
+        // Pre-write Geyser config so UDP port & Floodgate auth work out of the box
+        const geyserConfigDir = path.join(pluginsDir, 'Geyser-Spigot');
+        fs.mkdirSync(geyserConfigDir, { recursive: true });
+        const geyserCfgPath = path.join(geyserConfigDir, 'config.yml');
+        if (!fs.existsSync(geyserCfgPath)) {
+          const bPort = initialProps?.bedrockPort ?? state.meta.bedrockPort ?? 19132;
+          const jPort = initialProps?.port ?? state.meta.port ?? 25565;
+          const safeMotd = (initialProps?.name || state.meta.name).replace(/["\r\n]/g, '');
+          const geyserYaml = [
+            'bedrock:',
+            '  address: 0.0.0.0',
+            `  port: ${bPort}`,
+            '  clone-remote-port: false',
+            `  motd1: "${safeMotd}"`,
+            '  motd2: "Java + Bedrock Crossplay"',
+            `  server-name: "${safeMotd}"`,
+            'remote:',
+            '  address: auto',
+            `  port: ${jPort}`,
+            '  auth-type: floodgate',
+            'floodgate-key-file: key.pem',
+            'config-version: 4',
+            '',
+          ].join('\n');
+          fs.writeFileSync(geyserCfgPath, geyserYaml, 'utf8');
+        }
+      }
+
+      // 5. Write eula.txt & Java server.properties
+      fs.writeFileSync(
+        path.join(dir, 'eula.txt'),
+        '# Accepted via BedrockForge Panel\neula=true\n',
+        'utf8'
+      );
+
+      if (initialProps) {
+        writeServerProperties(dir, {
+          motd: initialProps.name,
+          'server-port': String(initialProps.port),
+          gamemode: initialProps.gamemode,
+          difficulty: initialProps.difficulty,
+          'max-players': String(initialProps.maxPlayers),
+          'level-name': 'world',
+          'level-seed': initialProps.levelSeed,
+          'enable-command-block': String(initialProps.allowCheats),
+          'online-mode': 'true',
+          'view-distance': '8',
+          'simulation-distance': '6',
+        });
+      }
+
+      state.meta.version = `Paper ${version}${engine === 'java-bedrock' ? ' + Geyser' : ''}`;
+      this.saveMeta(state);
+
+      state.status = 'stopped';
+      state.installProgress = 100;
+      state.installMessage = `Đã cài xong ${state.meta.version}`;
+      state.diskMb = Math.round((getDirectorySizeBytes(dir) / (1024 * 1024)) * 10) / 10;
+      this.appendLog(
+        state,
+        `Cài đặt hoàn tất! ${state.meta.version} đã sẵn sàng khởi động.`,
+        'system'
+      );
+      this.emitState(state);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      state.status = 'error';
+      state.installMessage = `Lỗi cài đặt: ${msg}`;
+      this.appendLog(state, `Cài đặt máy chủ Java thất bại: ${msg}`, 'error');
+      this.emitState(state);
+    }
+  }
+
   public async reinstallOrUpdateServer(id: string): Promise<ServerSummary> {
     const state = this.requireState(id);
     if (state.process) {
-      throw new Error('Hãy dừng máy chủ trước khi cập nhật phiên bản Bedrock.');
+      throw new Error('Hãy dừng máy chủ trước khi cập nhật lõi máy chủ.');
     }
+    const engine = this.getEngine(state.meta);
     state.status = 'installing';
     state.installProgress = 10;
-    state.installMessage = 'Đang kiểm tra phiên bản Bedrock mới nhất...';
+    state.installMessage =
+      engine === 'bedrock'
+        ? 'Đang kiểm tra phiên bản Bedrock mới nhất...'
+        : 'Đang cập nhật PaperMC và plugin...';
     this.emitState(state);
-    void this.installBedrockBinary(state);
+
+    if (engine === 'bedrock') {
+      void this.installBedrockBinary(state);
+    } else {
+      void this.installJavaPaperServer(state);
+    }
     return this.toSummary(state);
   }
 
@@ -546,24 +1106,55 @@ class BedrockServerManager extends EventEmitter {
     }
 
     const dir = resolveServerDir(id);
-    const binaryPath = path.join(dir, 'bedrock_server');
-    if (!fs.existsSync(binaryPath)) {
-      throw new Error('Không tìm thấy tệp bedrock_server. Hãy bấm "Cập nhật / Cài lại" trước.');
+    const engine = this.getEngine(state.meta);
+
+    let spawnCmd: string;
+    let spawnArgs: string[];
+    let spawnEnv: NodeJS.ProcessEnv = { ...process.env };
+
+    if (engine === 'bedrock') {
+      const binaryPath = path.join(dir, 'bedrock_server');
+      if (!fs.existsSync(binaryPath)) {
+        throw new Error('Không tìm thấy tệp bedrock_server. Hãy bấm "Cập nhật" trước.');
+      }
+      spawnCmd = binaryPath;
+      spawnArgs = [];
+      spawnEnv.LD_LIBRARY_PATH = dir;
+    } else {
+      const paperJar = path.join(dir, 'paper.jar');
+      if (!fs.existsSync(paperJar)) {
+        throw new Error('Không tìm thấy tệp paper.jar. Hãy bấm "Cập nhật" trước.');
+      }
+      const javaBin = this.findInstalledJavaBinary();
+      if (!javaBin) {
+        throw new Error(
+          'Java 21 Runtime chưa có sẵn (có thể hệ thống vừa khởi động lại). Hãy bấm "Cập nhật" để tải lại Java 21.'
+        );
+      }
+      // Allocate reasonable heap relative to host memory so it won't OOM inside containers
+      const totalMemMb = Math.floor(os.totalmem() / (1024 * 1024));
+      const xmxMb = Math.max(768, Math.min(2048, Math.floor(totalMemMb * 0.45)));
+      const xmsMb = Math.min(512, xmxMb);
+      spawnCmd = javaBin;
+      spawnArgs = [`-Xms${xmsMb}M`, `-Xmx${xmxMb}M`, '-jar', 'paper.jar', '--nogui'];
     }
 
     state.status = 'starting';
     state.startedAt = new Date().toISOString();
     state.onlinePlayers = [];
     state.lastCpuSample = null;
-    this.appendLog(state, 'Đang khởi chạy tiến trình bedrock_server...', 'system');
+    this.appendLog(
+      state,
+      engine === 'bedrock'
+        ? 'Đang khởi chạy tiến trình bedrock_server...'
+        : `Đang khởi chạy PaperMC (${engine === 'java-bedrock' ? 'Java + Bedrock Geyser' : 'Java'})...`,
+      'system'
+    );
     this.emitState(state);
 
-    const child = spawn(binaryPath, [], {
+    const child = spawn(spawnCmd, spawnArgs, {
       cwd: dir,
-      env: {
-        ...process.env,
-        LD_LIBRARY_PATH: dir,
-      },
+      env: spawnEnv,
       shell: false,
       stdio: ['pipe', 'pipe', 'pipe'],
     });
@@ -592,7 +1183,7 @@ class BedrockServerManager extends EventEmitter {
     });
 
     child.on('error', (err) => {
-      this.appendLog(state, `Không thể chạy bedrock_server: ${err.message}`, 'error');
+      this.appendLog(state, `Không thể chạy máy chủ: ${err.message}`, 'error');
       state.process = null;
       state.status = 'error';
       state.memoryMb = 0;
@@ -633,12 +1224,16 @@ class BedrockServerManager extends EventEmitter {
     if (!line) return;
     this.appendLog(state, line, defaultLevel);
 
-    if (line.includes('Server started.')) {
+    // Ready markers for both Bedrock BDS and Java PaperMC
+    if (
+      line.includes('Server started.') ||
+      /Done \([0-9.]+s\)! For help, type "help"/i.test(line)
+    ) {
       state.status = 'running';
       this.emitState(state);
     }
 
-    // Parse official BDS player connect/disconnect lines
+    // Bedrock BDS player connect/disconnect
     const connMatch = line.match(/Player connected:\s*([^,]+),\s*xuid:\s*(\S+)/i);
     if (connMatch) {
       const name = connMatch[1].trim();
@@ -657,6 +1252,24 @@ class BedrockServerManager extends EventEmitter {
       state.onlinePlayers = state.onlinePlayers.filter(
         (p) => p.xuid !== xuid && p.name !== name
       );
+      this.emitState(state);
+    }
+
+    // Java PaperMC player join/leave
+    const javaJoin = line.match(/:\s+([a-zA-Z0-9_.*-]{2,24}) joined the game/);
+    if (javaJoin) {
+      const name = javaJoin[1].trim();
+      state.onlinePlayers = [
+        ...state.onlinePlayers.filter((p) => p.name !== name),
+        { name, xuid: 'java', connectedAt: new Date().toISOString() },
+      ];
+      this.emitState(state);
+    }
+
+    const javaLeave = line.match(/:\s+([a-zA-Z0-9_.*-]{2,24}) left the game/);
+    if (javaLeave) {
+      const name = javaLeave[1].trim();
+      state.onlinePlayers = state.onlinePlayers.filter((p) => p.name !== name);
       this.emitState(state);
     }
   }
@@ -682,10 +1295,10 @@ class BedrockServerManager extends EventEmitter {
     const pid = state.process.pid;
     setTimeout(() => {
       if (state.process && state.process.pid === pid) {
-        this.appendLog(state, 'Tiến trình không dừng kịp sau 15 giây, gửi SIGTERM...', 'warn');
+        this.appendLog(state, 'Tiến trình không dừng kịp sau 20 giây, gửi SIGTERM...', 'warn');
         state.process.kill('SIGTERM');
       }
-    }, 15_000);
+    }, 20_000);
 
     return this.toSummary(state);
   }
@@ -708,7 +1321,7 @@ class BedrockServerManager extends EventEmitter {
     const proc = state.process;
     const waitExit = new Promise<void>((resolve) => {
       proc.once('exit', () => resolve());
-      setTimeout(() => resolve(), 18_000);
+      setTimeout(() => resolve(), 22_000);
     });
     this.stopServer(id);
     await waitExit;
@@ -727,7 +1340,6 @@ class BedrockServerManager extends EventEmitter {
     if (cleaned.length > 512) {
       throw new Error('Lệnh quá dài (tối đa 512 ký tự).');
     }
-    // Strip leading slash if user typed "/time set day"
     const normalized = cleaned.startsWith('/') ? cleaned.slice(1) : cleaned;
     this.appendLog(state, `> ${normalized}`, 'command');
     state.process.stdin.write(`${normalized}\n`);
@@ -801,11 +1413,19 @@ class BedrockServerManager extends EventEmitter {
     const outPath = resolveSafePath(backupDir, filename);
 
     const zip = new AdmZip();
-    const worldsDir = path.join(serverDir, 'worlds');
-    if (fs.existsSync(worldsDir)) {
-      zip.addLocalFolder(worldsDir, 'worlds');
+    for (const folder of ['worlds', 'world', 'world_nether', 'world_the_end']) {
+      const p = path.join(serverDir, folder);
+      if (fs.existsSync(p) && fs.statSync(p).isDirectory()) {
+        zip.addLocalFolder(p, folder);
+      }
     }
-    for (const cfg of ['server.properties', 'allowlist.json', 'permissions.json']) {
+    for (const cfg of [
+      'server.properties',
+      'allowlist.json',
+      'permissions.json',
+      'whitelist.json',
+      'ops.json',
+    ]) {
       const p = path.join(serverDir, cfg);
       if (fs.existsSync(p)) {
         zip.addLocalFile(p);
@@ -852,8 +1472,9 @@ class BedrockServerManager extends EventEmitter {
     }
     const backupPath = this.resolveBackupPath(id, filename);
     const serverDir = resolveServerDir(id);
-    const worldsDir = path.join(serverDir, 'worlds');
-    fs.rmSync(worldsDir, { recursive: true, force: true });
+    for (const folder of ['worlds', 'world', 'world_nether', 'world_the_end']) {
+      fs.rmSync(path.join(serverDir, folder), { recursive: true, force: true });
+    }
     safeExtractZip(backupPath, serverDir);
     this.appendLog(state, `Đã khôi phục dữ liệu thế giới từ "${filename}".`, 'system');
     state.diskMb = Math.round((getDirectorySizeBytes(serverDir) / (1024 * 1024)) * 10) / 10;
@@ -868,7 +1489,9 @@ class BedrockServerManager extends EventEmitter {
       id: String(t.id || `task-${Date.now()}`).replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 32),
       name: String(t.name || 'Tác vụ tự động').trim().slice(0, 64),
       type: t.type === 'backup' || t.type === 'restart' ? t.type : 'command',
-      command: t.command ? String(t.command).replace(/[\r\n]+/g, ' ').trim().slice(0, 256) : undefined,
+      command: t.command
+        ? String(t.command).replace(/[\r\n]+/g, ' ').trim().slice(0, 256)
+        : undefined,
       intervalMinutes: Math.max(1, Math.min(1440, Math.floor(Number(t.intervalMinutes) || 30))),
       enabled: Boolean(t.enabled),
       lastRunAt: t.lastRunAt ?? null,
@@ -925,7 +1548,11 @@ class BedrockServerManager extends EventEmitter {
   private readRealProcessStats(
     pid: number,
     prevSample: { procTicks: number; timeMs: number } | null
-  ): { memoryMb: number; cpuPercent: number; nextSample: { procTicks: number; timeMs: number } | null } {
+  ): {
+    memoryMb: number;
+    cpuPercent: number;
+    nextSample: { procTicks: number; timeMs: number } | null;
+  } {
     let memoryMb = 0;
     let cpuPercent = 0;
     let nextSample = prevSample;
@@ -937,7 +1564,7 @@ class BedrockServerManager extends EventEmitter {
         memoryMb = Math.round((Number(rssMatch[1]) / 1024) * 10) / 10;
       }
     } catch {
-      // process may have just exited
+      // ignore
     }
 
     try {
@@ -945,7 +1572,6 @@ class BedrockServerManager extends EventEmitter {
       const closeParen = statText.lastIndexOf(')');
       if (closeParen !== -1) {
         const fields = statText.slice(closeParen + 2).trim().split(/\s+/);
-        // utime is field index 11, stime is field index 12 after ')'
         const utime = Number(fields[11] || 0);
         const stime = Number(fields[12] || 0);
         const procTicks = utime + stime;
@@ -953,7 +1579,6 @@ class BedrockServerManager extends EventEmitter {
         if (prevSample && nowMs > prevSample.timeMs) {
           const deltaTicks = Math.max(0, procTicks - prevSample.procTicks);
           const deltaSec = (nowMs - prevSample.timeMs) / 1000;
-          // Standard Linux USER_HZ = 100 ticks/sec
           const rawPct = (deltaTicks / 100 / deltaSec) * 100;
           const cores = Math.max(1, os.cpus().length);
           cpuPercent = Math.min(100, Math.round((rawPct / cores) * 10) / 10);

@@ -1,39 +1,216 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import AdmZip from 'adm-zip';
 import type { Request, Response, NextFunction } from 'express';
 
-export const DATA_ROOT = process.env.BEDROCK_DATA_DIR?.trim()
-  ? path.resolve(process.env.BEDROCK_DATA_DIR.trim())
-  : path.join(os.tmpdir(), 'bedrockforge-data');
+function resolveDataRoot(): string {
+  const envVal = process.env.BEDROCK_DATA_DIR?.trim();
+  const appRoot = path.resolve(process.cwd());
+  if (!envVal) {
+    return path.join(os.tmpdir(), 'bedrockforge-data');
+  }
+  if (!path.isAbsolute(envVal)) {
+    const safeName = envVal.replace(/[^a-zA-Z0-9._-]/g, '_') || 'bedrockforge-data';
+    return path.join(os.tmpdir(), safeName);
+  }
+  const resolved = path.resolve(envVal);
+  if (resolved === appRoot || resolved.startsWith(appRoot + path.sep)) {
+    return path.join(os.tmpdir(), path.basename(resolved) || 'bedrockforge-data');
+  }
+  return resolved;
+}
+
+export const DATA_ROOT = resolveDataRoot();
 export const SERVERS_ROOT = path.join(DATA_ROOT, 'servers');
 export const BACKUPS_ROOT = path.join(DATA_ROOT, 'backups');
 export const CACHE_ROOT = path.join(DATA_ROOT, 'cache');
-const AUTH_FILE = path.join(DATA_ROOT, 'auth.json');
+export const JRE_ROOT = path.join(DATA_ROOT, 'jre');
+export const PLAYIT_ROOT = path.join(DATA_ROOT, 'playit');
 
-const SESSION_SECRET =
-  process.env.PANEL_SESSION_SECRET?.trim() ||
-  crypto.randomBytes(32).toString('hex');
+const BOOTSTRAP_OWNER_EMAIL = 'nguyenhphuc956@gmail.com';
+const FIREBASE_CERTS_URL =
+  'https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com';
 
-const SESSION_TTL_MS = 12 * 60 * 60 * 1000; // 12 hours
-
-interface StoredAuth {
-  salt: string;
-  hash: string;
-  createdAt: string;
+export interface AuthenticatedUser {
+  uid: string;
+  email: string;
+  name: string;
+  isBootstrapOwner: boolean;
 }
 
-interface RateLimitBucket {
-  failures: number;
-  resetAt: number;
+declare global {
+  namespace Express {
+    interface Request {
+      authUser?: AuthenticatedUser;
+    }
+  }
 }
 
-const loginRateLimits = new Map<string, RateLimitBucket>();
+let cachedFirebaseProjectId: string | null = null;
+function getFirebaseProjectId(): string {
+  if (cachedFirebaseProjectId) return cachedFirebaseProjectId;
+  const cfgPath = path.resolve(process.cwd(), 'firebase-applet-config.json');
+  const raw = JSON.parse(fs.readFileSync(cfgPath, 'utf8')) as { projectId?: string };
+  if (!raw.projectId) {
+    throw new Error('Thiếu cấu hình projectId trong firebase-applet-config.json.');
+  }
+  cachedFirebaseProjectId = raw.projectId;
+  return cachedFirebaseProjectId;
+}
+
+let cachedCerts: Record<string, string> | null = null;
+let cachedCertsExpiresAt = 0;
+
+async function fetchGooglePublicCerts(): Promise<Record<string, string>> {
+  const now = Date.now();
+  if (cachedCerts && now < cachedCertsExpiresAt) {
+    return cachedCerts;
+  }
+
+  const res = await fetch(FIREBASE_CERTS_URL, {
+    headers: { Accept: 'application/json' },
+  });
+  if (!res.ok) {
+    throw new Error(`Không thể tải khóa công khai xác thực Google (HTTP ${res.status}).`);
+  }
+
+  const cacheControl = res.headers.get('cache-control') || '';
+  const maxAgeMatch = cacheControl.match(/max-age=(\d+)/i);
+  const maxAgeSec = maxAgeMatch ? Math.min(21600, Math.max(60, Number(maxAgeMatch[1]))) : 3600;
+
+  cachedCerts = (await res.json()) as Record<string, string>;
+  cachedCertsExpiresAt = now + maxAgeSec * 1000;
+  return cachedCerts;
+}
+
+export async function verifyFirebaseIdToken(
+  token: string | undefined | null
+): Promise<AuthenticatedUser | null> {
+  if (!token || typeof token !== 'string') return null;
+  const parts = token.split('.');
+  if (parts.length !== 3) return null;
+
+  const [headerB64, payloadB64, sigB64] = parts;
+  let header: { alg?: string; kid?: string };
+  let payload: {
+    aud?: string;
+    iss?: string;
+    sub?: string;
+    email?: string;
+    email_verified?: boolean;
+    name?: string;
+    exp?: number;
+    iat?: number;
+    auth_time?: number;
+  };
+
+  try {
+    header = JSON.parse(Buffer.from(headerB64, 'base64url').toString('utf8'));
+    payload = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8'));
+  } catch {
+    return null;
+  }
+
+  if (header.alg !== 'RS256' || typeof header.kid !== 'string' || !header.kid) {
+    return null;
+  }
+
+  const projectId = getFirebaseProjectId();
+  const nowSec = Math.floor(Date.now() / 1000);
+  if (
+    payload.aud !== projectId ||
+    payload.iss !== `https://securetoken.google.com/${projectId}` ||
+    typeof payload.sub !== 'string' ||
+    payload.sub.length === 0 ||
+    payload.sub.length > 128 ||
+    typeof payload.exp !== 'number' ||
+    payload.exp <= nowSec ||
+    typeof payload.iat !== 'number' ||
+    payload.iat > nowSec + 300 ||
+    payload.email_verified !== true ||
+    typeof payload.email !== 'string' ||
+    !payload.email
+  ) {
+    return null;
+  }
+
+  // Optional allowlist restriction via environment variable
+  const allowedEmailsRaw = process.env.PANEL_ALLOWED_EMAILS?.trim();
+  if (allowedEmailsRaw) {
+    const allowSet = new Set(
+      allowedEmailsRaw
+        .split(',')
+        .map((e) => e.trim().toLowerCase())
+        .filter(Boolean)
+    );
+    if (allowSet.size > 0 && !allowSet.has(payload.email.toLowerCase())) {
+      return null;
+    }
+  }
+
+  try {
+    let certs = await fetchGooglePublicCerts();
+    let pem = certs[header.kid];
+    if (!pem) {
+      // Refresh once in case Google rotated keys
+      cachedCertsExpiresAt = 0;
+      certs = await fetchGooglePublicCerts();
+      pem = certs[header.kid];
+      if (!pem) return null;
+    }
+
+    const verifier = crypto.createVerify('RSA-SHA256');
+    verifier.update(`${headerB64}.${payloadB64}`);
+    verifier.end();
+    const sigBuf = Buffer.from(sigB64, 'base64url');
+    if (!verifier.verify(pem, sigBuf)) {
+      return null;
+    }
+  } catch {
+    return null;
+  }
+
+  return {
+    uid: payload.sub,
+    email: payload.email.toLowerCase(),
+    name: typeof payload.name === 'string' && payload.name.trim() ? payload.name.trim() : payload.email,
+    isBootstrapOwner: payload.email.toLowerCase() === BOOTSTRAP_OWNER_EMAIL,
+  };
+}
+
+export function extractBearerToken(req: Request): string | null {
+  const header = req.headers.authorization;
+  if (header && header.startsWith('Bearer ')) {
+    return header.slice(7).trim();
+  }
+  if (typeof req.query.token === 'string' && req.query.token.length > 0) {
+    return req.query.token;
+  }
+  return null;
+}
+
+export async function requireGoogleAuth(
+  req: Request,
+  res: Response,
+  next: NextFunction
+): Promise<void> {
+  const token = extractBearerToken(req);
+  const user = await verifyFirebaseIdToken(token);
+  if (!user) {
+    res.status(401).json({
+      error: 'Phiên đăng nhập Google không hợp lệ hoặc đã hết hạn. Vui lòng đăng nhập lại.',
+    });
+    return;
+  }
+  req.authUser = user;
+  next();
+}
 
 export function ensureDataDirectories(): void {
-  for (const dir of [DATA_ROOT, SERVERS_ROOT, BACKUPS_ROOT, CACHE_ROOT]) {
+  for (const dir of [DATA_ROOT, SERVERS_ROOT, BACKUPS_ROOT, CACHE_ROOT, JRE_ROOT, PLAYIT_ROOT]) {
     fs.mkdirSync(dir, { recursive: true });
   }
 }
@@ -44,7 +221,9 @@ export function isValidServerId(id: string): boolean {
 
 export function resolveServerDir(serverId: string): string {
   if (!isValidServerId(serverId)) {
-    throw new Error('Mã máy chủ không hợp lệ (chỉ dùng chữ thường, số, dấu gạch ngang hoặc gạch dưới, dài 2–32 ký tự).');
+    throw new Error(
+      'Mã máy chủ không hợp lệ (chỉ dùng chữ thường, số, dấu gạch ngang hoặc gạch dưới, dài 2–32 ký tự).'
+    );
   }
   const resolved = path.resolve(SERVERS_ROOT, serverId);
   if (!resolved.startsWith(SERVERS_ROOT + path.sep)) {
@@ -133,176 +312,115 @@ export function safeExtractZip(
   return { extractedCount };
 }
 
-export function validateMojangDownloadUrl(urlString: string): URL {
+// --- Strict Public Hostname / IPv4 Validation ---
+
+export function isPrivateOrReservedIpv4(ip: string): boolean {
+  const parts = ip.split('.').map(Number);
+  if (parts.length !== 4 || parts.some((n) => Number.isNaN(n) || n < 0 || n > 255)) {
+    return true;
+  }
+  const [a, b] = parts;
+  if (a === 0 || a === 10 || a === 127) return true;
+  if (a === 169 && b === 254) return true;
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 192 && b === 168) return true;
+  if (a === 100 && b >= 64 && b <= 127) return true;
+  return false;
+}
+
+export function validatePublicHost(rawInput: string): string {
+  const trimmed = rawInput.trim().toLowerCase();
+  if (!trimmed) return '';
+
+  // Strip accidental http:// or https:// or trailing slash
+  if (/^https?:\/\//i.test(trimmed) || trimmed.includes('/') || /\s/.test(trimmed)) {
+    throw new Error(
+      'Chỉ nhập địa chỉ IP hoặc tên miền (ví dụ: ten-server.gl.at.ply.gg hoặc 103.45.67.89), không nhập http:// hay dấu cách.'
+    );
+  }
+  if (trimmed.includes(':')) {
+    throw new Error('Không ghép :port vào ô IP — hãy nhập số cổng vào ô Port riêng bên cạnh.');
+  }
+  if (trimmed.length > 253) {
+    throw new Error('Địa chỉ máy chủ quá dài (tối đa 253 ký tự).');
+  }
+
+  // Case 1: IPv4 address
+  if (net.isIPv4(trimmed)) {
+    if (isPrivateOrReservedIpv4(trimmed)) {
+      throw new Error(
+        `Địa chỉ ${trimmed} là IP nội bộ/mạng LAN nên bạn bè bên ngoài sẽ không vào được. Hãy dùng IP công khai của VPS hoặc đường hầm Playit.gg.`
+      );
+    }
+    return trimmed;
+  }
+
+  // Reject IPv6 literal in host box for simplicity
+  if (net.isIPv6(trimmed)) {
+    throw new Error('Vui lòng nhập địa chỉ IPv4 công khai hoặc tên miền (ví dụ: server.gl.at.ply.gg).');
+  }
+
+  // Case 2: Public domain name (FQDN) — MUST contain at least one dot and valid TLD
+  if (!trimmed.includes('.')) {
+    throw new Error(
+      `Địa chỉ "${rawInput.trim()}" không phải IP hay tên miền hợp lệ (thiếu đuôi tên miền như .ply.gg, .joinmc.link, .com hoặc dạng IP x.x.x.x).`
+    );
+  }
+
+  const labels = trimmed.split('.');
+  if (labels.length < 2) {
+    throw new Error('Tên miền không hợp lệ.');
+  }
+  for (const label of labels) {
+    if (!/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label)) {
+      throw new Error(
+        `Tên miền "${rawInput.trim()}" chứa ký tự không hợp lệ (chỉ dùng chữ cái không dấu, số, dấu gạch ngang và dấu chấm).`
+      );
+    }
+  }
+  const tld = labels[labels.length - 1];
+  if (!/^[a-z]{2,24}$/.test(tld)) {
+    throw new Error(`Đuôi tên miền ".${tld}" không hợp lệ.`);
+  }
+  if (['local', 'localhost', 'internal', 'lan', 'invalid', 'example'].includes(tld)) {
+    throw new Error(`Tên miền ".${tld}" là tên miền nội bộ, Minecraft bên ngoài không thể kết nối.`);
+  }
+  if (trimmed.endsWith('.run.app')) {
+    throw new Error(
+      'Tên miền .run.app là địa chỉ web (chỉ chạy HTTPS), không hỗ trợ cổng game Minecraft TCP/UDP. Hãy dùng nút Bật Playit.gg để lấy địa chỉ thật!'
+    );
+  }
+
+  return trimmed;
+}
+
+// --- Strict HTTPS Download Allowlists ---
+
+const ALLOWED_DOWNLOAD_HOSTS = new Set([
+  // Mojang BDS
+  'www.minecraft.net',
+  'minecraft.azureedge.net',
+  'net-secondary.web.minecraft-services.net',
+  'piston-data.mojang.com',
+  // PaperMC
+  'fill.papermc.io',
+  'fill-data.papermc.io',
+  // GeyserMC & Floodgate
+  'download.geysermc.org',
+  // Eclipse Adoptium JRE & Playit.gg releases
+  'api.adoptium.net',
+  'github.com',
+  'objects.githubusercontent.com',
+  'release-assets.githubusercontent.com',
+]);
+
+export function validateTrustedDownloadUrl(urlString: string): URL {
   const parsed = new URL(urlString);
   if (parsed.protocol !== 'https:') {
     throw new Error('Chỉ chấp nhận tải xuống qua giao thức HTTPS.');
   }
-  const allowedHosts = new Set([
-    'www.minecraft.net',
-    'minecraft.azureedge.net',
-    'net-secondary.web.minecraft-services.net',
-    'piston-data.mojang.com',
-  ]);
-  if (!allowedHosts.has(parsed.hostname)) {
+  if (!ALLOWED_DOWNLOAD_HOSTS.has(parsed.hostname)) {
     throw new Error(`Tên miền tải xuống không nằm trong danh sách tin cậy: ${parsed.hostname}`);
   }
   return parsed;
-}
-
-// --- Authentication & Session Management ---
-
-function getEnvPassword(): string | null {
-  const val = process.env.PANEL_ADMIN_PASSWORD?.trim();
-  return val && val.length > 0 ? val : null;
-}
-
-function readStoredAuth(): StoredAuth | null {
-  if (!fs.existsSync(AUTH_FILE)) return null;
-  try {
-    const raw = JSON.parse(fs.readFileSync(AUTH_FILE, 'utf8')) as StoredAuth;
-    if (typeof raw.salt === 'string' && typeof raw.hash === 'string') {
-      return raw;
-    }
-    return null;
-  } catch {
-    return null;
-  }
-}
-
-export function getAuthStatus(): { configured: boolean; viaEnv: boolean } {
-  if (getEnvPassword()) {
-    return { configured: true, viaEnv: true };
-  }
-  return { configured: readStoredAuth() !== null, viaEnv: false };
-}
-
-function hashPasswordScrypt(password: string, salt: string): Buffer {
-  return crypto.scryptSync(password, salt, 64);
-}
-
-export function claimAdminPassword(password: string): string {
-  const status = getAuthStatus();
-  if (status.configured) {
-    throw new Error('Mật khẩu quản trị đã được thiết lập trước đó.');
-  }
-  if (typeof password !== 'string' || password.length < 6 || password.length > 128) {
-    throw new Error('Mật khẩu cần dài từ 6 đến 128 ký tự.');
-  }
-  ensureDataDirectories();
-  const salt = crypto.randomBytes(16).toString('hex');
-  const hash = hashPasswordScrypt(password, salt).toString('hex');
-  const payload: StoredAuth = {
-    salt,
-    hash,
-    createdAt: new Date().toISOString(),
-  };
-  fs.writeFileSync(AUTH_FILE, JSON.stringify(payload, null, 2), { mode: 0o600 });
-  return createSessionToken();
-}
-
-function verifyPassword(password: string): boolean {
-  const envPass = getEnvPassword();
-  if (envPass) {
-    const a = crypto.createHash('sha256').update(password).digest();
-    const b = crypto.createHash('sha256').update(envPass).digest();
-    return crypto.timingSafeEqual(a, b);
-  }
-  const stored = readStoredAuth();
-  if (!stored) return false;
-  const candidate = hashPasswordScrypt(password, stored.salt);
-  const expected = Buffer.from(stored.hash, 'hex');
-  if (candidate.length !== expected.length) return false;
-  return crypto.timingSafeEqual(candidate, expected);
-}
-
-export function checkLoginRateLimit(ip: string): { allowed: boolean; retryAfterSec: number } {
-  const now = Date.now();
-  const bucket = loginRateLimits.get(ip);
-  if (!bucket || now > bucket.resetAt) {
-    return { allowed: true, retryAfterSec: 0 };
-  }
-  if (bucket.failures >= 5) {
-    return { allowed: false, retryAfterSec: Math.ceil((bucket.resetAt - now) / 1000) };
-  }
-  return { allowed: true, retryAfterSec: 0 };
-}
-
-export function recordLoginFailure(ip: string): void {
-  const now = Date.now();
-  const bucket = loginRateLimits.get(ip);
-  if (!bucket || now > bucket.resetAt) {
-    loginRateLimits.set(ip, { failures: 1, resetAt: now + 3 * 60 * 1000 });
-  } else {
-    bucket.failures += 1;
-  }
-}
-
-export function clearLoginFailures(ip: string): void {
-  loginRateLimits.delete(ip);
-}
-
-export function loginAdmin(password: string, ip: string): string {
-  const limit = checkLoginRateLimit(ip);
-  if (!limit.allowed) {
-    throw new Error(`Thử sai quá nhiều lần. Vui lòng chờ ${limit.retryAfterSec} giây.`);
-  }
-  if (!verifyPassword(password)) {
-    recordLoginFailure(ip);
-    throw new Error('Mật khẩu quản trị không đúng.');
-  }
-  clearLoginFailures(ip);
-  return createSessionToken();
-}
-
-export function createSessionToken(): string {
-  const exp = Date.now() + SESSION_TTL_MS;
-  const nonce = crypto.randomBytes(12).toString('hex');
-  const payload = Buffer.from(JSON.stringify({ role: 'admin', exp, nonce })).toString('base64url');
-  const sig = crypto.createHmac('sha256', SESSION_SECRET).update(payload).digest('base64url');
-  return `${payload}.${sig}`;
-}
-
-export function verifySessionToken(token: string | undefined | null): boolean {
-  if (!token || typeof token !== 'string') return false;
-  const parts = token.split('.');
-  if (parts.length !== 2) return false;
-  const [payload, sig] = parts;
-  const expectedSig = crypto
-    .createHmac('sha256', SESSION_SECRET)
-    .update(payload)
-    .digest('base64url');
-  const a = Buffer.from(sig);
-  const b = Buffer.from(expectedSig);
-  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return false;
-
-  try {
-    const parsed = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8')) as {
-      role?: string;
-      exp?: number;
-    };
-    return parsed.role === 'admin' && typeof parsed.exp === 'number' && parsed.exp > Date.now();
-  } catch {
-    return false;
-  }
-}
-
-export function extractBearerToken(req: Request): string | null {
-  const header = req.headers.authorization;
-  if (header && header.startsWith('Bearer ')) {
-    return header.slice(7).trim();
-  }
-  if (typeof req.query.token === 'string' && req.query.token.length > 0) {
-    return req.query.token;
-  }
-  return null;
-}
-
-export function requireAdminAuth(req: Request, res: Response, next: NextFunction): void {
-  const token = extractBearerToken(req);
-  if (!verifySessionToken(token)) {
-    res.status(401).json({ error: 'Phiên đăng nhập không hợp lệ hoặc đã hết hạn.' });
-    return;
-  }
-  next();
 }
