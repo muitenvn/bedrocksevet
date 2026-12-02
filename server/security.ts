@@ -1,10 +1,13 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import AdmZip from 'adm-zip';
 import type { Request, Response, NextFunction } from 'express';
 
-export const DATA_ROOT = path.resolve(process.cwd(), 'data');
+export const DATA_ROOT = process.env.BEDROCK_DATA_DIR?.trim()
+  ? path.resolve(process.env.BEDROCK_DATA_DIR.trim())
+  : path.join(os.tmpdir(), 'bedrockforge-data');
 export const SERVERS_ROOT = path.join(DATA_ROOT, 'servers');
 export const BACKUPS_ROOT = path.join(DATA_ROOT, 'backups');
 export const CACHE_ROOT = path.join(DATA_ROOT, 'cache');

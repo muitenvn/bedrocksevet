@@ -481,6 +481,8 @@ class BedrockServerManager extends EventEmitter {
       safeExtractZip(cacheZipPath, dir, {
         skipExistingFiles: new Set(['server.properties', 'allowlist.json', 'permissions.json']),
       });
+      // Remove downloaded archive after extraction to keep disk usage low
+      fs.rmSync(cacheZipPath, { force: true });
 
       const binaryPath = path.join(dir, 'bedrock_server');
       if (!fs.existsSync(binaryPath)) {
