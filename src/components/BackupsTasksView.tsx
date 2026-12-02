@@ -11,10 +11,12 @@ import {
 } from 'lucide-react';
 import type { BackupEntry, ScheduledTask, ServerSummary } from '../../server/types';
 import { api } from '../lib/api';
+import { GoogleDriveBackupPanel } from './GoogleDriveBackupPanel';
 
 interface BackupsTasksViewProps {
   server: ServerSummary;
   onTasksUpdated: (tasks: ScheduledTask[]) => void;
+  onServerImported: (server: ServerSummary) => void;
   onNotify: (msg: string, type?: 'success' | 'error') => void;
 }
 
@@ -26,6 +28,7 @@ function formatSize(bytes: number): string {
 export function BackupsTasksView({
   server,
   onTasksUpdated,
+  onServerImported,
   onNotify,
 }: BackupsTasksViewProps) {
   const [backups, setBackups] = useState<BackupEntry[]>([]);
@@ -133,7 +136,15 @@ export function BackupsTasksView({
   };
 
   return (
-    <div className="grid grid-cols-1 xl:grid-cols-2 gap-6 items-start">
+    <div className="space-y-6">
+      <GoogleDriveBackupPanel
+        activeServer={server}
+        onServerImported={onServerImported}
+        onLocalBackupsChanged={() => void loadBackups()}
+        onNotify={onNotify}
+      />
+
+      <div className="grid grid-cols-1 xl:grid-cols-2 gap-6 items-start">
       {/* World Backups */}
       <section className="bg-[#121821] border border-white/[0.08] rounded-xl overflow-hidden">
         <div className="px-5 py-3.5 border-b border-white/[0.08]">
@@ -364,6 +375,7 @@ export function BackupsTasksView({
           </div>
         )}
       </section>
+      </div>
     </div>
   );
 }

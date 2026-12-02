@@ -300,6 +300,10 @@ function normalizeAndValidateEmail(rawEmail: string): string {
   return email;
 }
 
+export function hasAnyEmailUser(): boolean {
+  return readStoredUsers().length > 0;
+}
+
 export function registerEmailAccount(
   rawEmail: string,
   password: string,
@@ -308,8 +312,8 @@ export function registerEmailAccount(
   const email = normalizeAndValidateEmail(rawEmail);
   checkAllowedEmail(email);
 
-  if (typeof password !== 'string' || password.length < 8 || password.length > 128) {
-    throw new Error('Mật khẩu cần dài từ 8 đến 128 ký tự để bảo vệ máy chủ của bạn.');
+  if (typeof password !== 'string' || password.length < 6 || password.length > 128) {
+    throw new Error('Mật khẩu cần dài từ 6 đến 128 ký tự để bảo vệ máy chủ của bạn.');
   }
 
   const users = readStoredUsers();

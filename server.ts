@@ -37,6 +37,7 @@ import {
   clearSessionCookie,
   ensureDataDirectories,
   extractBearerToken,
+  hasAnyEmailUser,
   issueSessionToken,
   loginEmailAccount,
   parseCookieHeader,
@@ -99,6 +100,14 @@ const upload = multer({
   },
 });
 
+const backupUpload = multer({
+  dest: UPLOAD_TMP_DIR,
+  limits: {
+    fileSize: 250 * 1024 * 1024, // 250 MB max backup zip upload
+    files: 1,
+  },
+});
+
 function sendError(res: express.Response, err: unknown, status = 400): void {
   const message = err instanceof Error ? err.message : 'Đã xảy ra lỗi không xác định.';
   res.status(status).json({ error: message });
@@ -116,17 +125,18 @@ app.get('/api/health', (_req, res) => {
 });
 
 app.get('/api/auth/session', async (req, res) => {
+  const hasAnyUser = hasAnyEmailUser();
   try {
     const token = extractBearerToken(req);
     const user = await verifyAnyAuthToken(token);
     if (!user) {
-      res.json({ authenticated: false, user: null });
+      res.json({ authenticated: false, user: null, hasAnyUser });
       return;
     }
     const freshToken = issueSessionToken(user);
-    res.json({ authenticated: true, user, token: freshToken });
+    res.json({ authenticated: true, user, token: freshToken, hasAnyUser });
   } catch {
-    res.json({ authenticated: false, user: null });
+    res.json({ authenticated: false, user: null, hasAnyUser });
   }
 });
 
@@ -217,6 +227,10 @@ api.post('/playit/start', async (_req, res) => {
 
 api.post('/playit/stop', (_req, res) => {
   res.json({ playit: playitManager.stop() });
+});
+
+api.post('/playit/reset', (_req, res) => {
+  res.json({ playit: playitManager.reset() });
 });
 
 // GitHub Actions workflow template read
@@ -685,6 +699,56 @@ api.post('/servers/:id/backups/:filename/restore', async (req, res) => {
     sendError(res, err, 400);
   }
 });
+
+api.post('/servers/import-backup', backupUpload.single('file'), async (req, res) => {
+  const uploaded = req.file;
+  try {
+    if (!uploaded) {
+      res.status(400).json({ error: 'Thiếu tệp sao lưu .zip để khôi phục.' });
+      return;
+    }
+    const rawEngine = req.body?.engine;
+    const engine: ServerEngine | undefined =
+      rawEngine === 'bedrock' || rawEngine === 'java' || rawEngine === 'java-bedrock'
+        ? rawEngine
+        : undefined;
+    const summary = await bedrockManager.importServerFromBackupZip(uploaded.path, req.authUser!, {
+      serverId: typeof req.body?.serverId === 'string' ? req.body.serverId : undefined,
+      serverName: typeof req.body?.serverName === 'string' ? req.body.serverName : undefined,
+      engine,
+    });
+    res.status(201).json({ server: summary });
+  } catch (err) {
+    sendError(res, err, 400);
+  } finally {
+    if (uploaded) fs.rmSync(uploaded.path, { force: true });
+  }
+});
+
+api.post(
+  '/servers/:id/backups/restore-upload',
+  backupUpload.single('file'),
+  async (req, res) => {
+    const uploaded = req.file;
+    try {
+      assertOwned(req);
+      if (!uploaded) {
+        res.status(400).json({ error: 'Thiếu tệp sao lưu .zip để khôi phục.' });
+        return;
+      }
+      const sourceLabel =
+        typeof req.body?.sourceLabel === 'string' && req.body.sourceLabel.trim()
+          ? req.body.sourceLabel.trim().slice(0, 80)
+          : uploaded.originalname || 'Google Drive';
+      await bedrockManager.restoreBackupFromZipFile(req.params.id, uploaded.path, sourceLabel);
+      res.json({ restored: true });
+    } catch (err) {
+      sendError(res, err, 400);
+    } finally {
+      if (uploaded) fs.rmSync(uploaded.path, { force: true });
+    }
+  }
+);
 
 api.delete('/servers/:id/backups/:filename', (req, res) => {
   try {

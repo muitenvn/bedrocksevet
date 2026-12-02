@@ -240,8 +240,17 @@ class BedrockServerManager extends EventEmitter {
     const state = this.servers.get(id);
     if (!state) return false;
     if (user.isBootstrapOwner) return true;
-    if (!state.meta.ownerUid) return false;
-    return state.meta.ownerUid === user.uid;
+    if (state.meta.ownerUid && state.meta.ownerUid === user.uid) return true;
+    // Allow cryptographically verified Google Sign-In to access servers created with the same Gmail
+    if (
+      !user.uid.startsWith('email_') &&
+      state.meta.ownerEmail &&
+      user.email &&
+      state.meta.ownerEmail.trim().toLowerCase() === user.email.trim().toLowerCase()
+    ) {
+      return true;
+    }
+    return false;
   }
 
   public assertUserAccess(id: string, user: AuthenticatedUser): RuntimeServerState {
@@ -1413,23 +1422,38 @@ class BedrockServerManager extends EventEmitter {
     const outPath = resolveSafePath(backupDir, filename);
 
     const zip = new AdmZip();
-    for (const folder of ['worlds', 'world', 'world_nether', 'world_the_end']) {
+    for (const folder of [
+      'worlds',
+      'world',
+      'world_nether',
+      'world_the_end',
+      'behavior_packs',
+      'resource_packs',
+    ]) {
       const p = path.join(serverDir, folder);
       if (fs.existsSync(p) && fs.statSync(p).isDirectory()) {
         zip.addLocalFolder(p, folder);
       }
     }
     for (const cfg of [
+      META_FILENAME,
       'server.properties',
       'allowlist.json',
       'permissions.json',
       'whitelist.json',
       'ops.json',
+      'valid_known_packs.json',
+      'world_behavior_packs.json',
+      'world_resource_packs.json',
     ]) {
       const p = path.join(serverDir, cfg);
-      if (fs.existsSync(p)) {
+      if (fs.existsSync(p) && fs.statSync(p).isFile()) {
         zip.addLocalFile(p);
       }
+    }
+    const geyserCfg = path.join(serverDir, 'plugins', 'Geyser-Spigot', 'config.yml');
+    if (fs.existsSync(geyserCfg) && fs.statSync(geyserCfg).isFile()) {
+      zip.addLocalFile(geyserCfg, 'plugins/Geyser-Spigot');
     }
     zip.writeZip(outPath);
 
@@ -1466,19 +1490,161 @@ class BedrockServerManager extends EventEmitter {
   }
 
   public async restoreBackup(id: string, filename: string): Promise<void> {
+    const backupPath = this.resolveBackupPath(id, filename);
+    await this.restoreBackupFromZipFile(id, backupPath, filename);
+  }
+
+  public async restoreBackupFromZipFile(
+    id: string,
+    zipPath: string,
+    sourceLabel = 'Google Drive'
+  ): Promise<void> {
     const state = this.requireState(id);
     if (state.process) {
       throw new Error('Vui lòng dừng máy chủ trước khi khôi phục bản sao lưu.');
     }
-    const backupPath = this.resolveBackupPath(id, filename);
     const serverDir = resolveServerDir(id);
     for (const folder of ['worlds', 'world', 'world_nether', 'world_the_end']) {
       fs.rmSync(path.join(serverDir, folder), { recursive: true, force: true });
     }
-    safeExtractZip(backupPath, serverDir);
-    this.appendLog(state, `Đã khôi phục dữ liệu thế giới từ "${filename}".`, 'system');
+    safeExtractZip(zipPath, serverDir, {
+      skipExistingFiles: new Set([META_FILENAME]),
+    });
+    this.appendLog(state, `Đã khôi phục dữ liệu thế giới từ "${sourceLabel}".`, 'system');
     state.diskMb = Math.round((getDirectorySizeBytes(serverDir) / (1024 * 1024)) * 10) / 10;
     this.emitState(state);
+  }
+
+  public async importServerFromBackupZip(
+    zipPath: string,
+    owner: AuthenticatedUser,
+    hints?: {
+      serverId?: string;
+      serverName?: string;
+      engine?: ServerEngine;
+    }
+  ): Promise<ServerSummary> {
+    let embeddedMeta: Partial<ServerMetaFile> = {};
+    try {
+      const zip = new AdmZip(zipPath);
+      const metaEntry = zip.getEntry(META_FILENAME);
+      if (metaEntry) {
+        const parsed = JSON.parse(metaEntry.getData().toString('utf8')) as Partial<ServerMetaFile>;
+        if (parsed && typeof parsed === 'object') {
+          embeddedMeta = parsed;
+        }
+      }
+    } catch {
+      throw new Error('Tệp sao lưu .zip không hợp lệ hoặc bị hỏng.');
+    }
+
+    const rawCandidateId = (hints?.serverId || embeddedMeta.id || 'drive-world')
+      .toLowerCase()
+      .replace(/[^a-z0-9-_]/g, '-')
+      .replace(/^-+/, '')
+      .slice(0, 24);
+    let id = isValidServerId(rawCandidateId) ? rawCandidateId : 'drive-world';
+    if (this.servers.has(id)) {
+      const suffix = `-${String(Date.now()).slice(-4)}`;
+      id = `${id.slice(0, 32 - suffix.length)}${suffix}`;
+    }
+
+    const rawEngine = hints?.engine || embeddedMeta.engine;
+    const engine: ServerEngine =
+      rawEngine === 'java' || rawEngine === 'java-bedrock' ? rawEngine : 'bedrock';
+    const channel: BedrockChannel = embeddedMeta.channel === 'preview' ? 'preview' : 'release';
+    const name = (hints?.serverName || embeddedMeta.name || `Khôi phục (${id})`)
+      .trim()
+      .slice(0, 64);
+    const defaultPort = engine === 'bedrock' ? 19132 : 25565;
+    const port =
+      typeof embeddedMeta.port === 'number' &&
+      embeddedMeta.port >= 1024 &&
+      embeddedMeta.port <= 65530
+        ? Math.floor(embeddedMeta.port)
+        : defaultPort;
+    const portV6 = port + 1;
+    const bedrockPort =
+      engine === 'java-bedrock'
+        ? typeof embeddedMeta.bedrockPort === 'number' &&
+          embeddedMeta.bedrockPort >= 1024 &&
+          embeddedMeta.bedrockPort <= 65530
+          ? Math.floor(embeddedMeta.bedrockPort)
+          : 19132
+        : engine === 'bedrock'
+        ? port
+        : null;
+    const javaPort = engine === 'bedrock' ? null : port;
+
+    const serverDir = resolveServerDir(id);
+    fs.mkdirSync(serverDir, { recursive: true });
+    safeExtractZip(zipPath, serverDir, {
+      skipExistingFiles: new Set([META_FILENAME]),
+    });
+
+    const paperVer =
+      typeof embeddedMeta.version === 'string' && /^Paper\s+/i.test(embeddedMeta.version)
+        ? embeddedMeta.version.replace(/^Paper\s+/i, '').trim()
+        : '1.21.11';
+
+    const meta: ServerMetaFile = {
+      id,
+      name,
+      ownerUid: owner.uid,
+      ownerEmail: owner.email,
+      engine,
+      channel,
+      version:
+        engine === 'bedrock'
+          ? embeddedMeta.version || 'Đang tải...'
+          : `Paper ${paperVer}`,
+      port,
+      portV6,
+      bedrockPort,
+      javaPort,
+      publicHost: embeddedMeta.publicHost || '',
+      publicPort: embeddedMeta.publicPort ?? null,
+      publicBedrockHost: embeddedMeta.publicBedrockHost || '',
+      publicBedrockPort: embeddedMeta.publicBedrockPort ?? null,
+      createdAt: new Date().toISOString(),
+      tasks: Array.isArray(embeddedMeta.tasks) ? embeddedMeta.tasks : [],
+    };
+
+    const state: RuntimeServerState = {
+      meta,
+      status: 'installing',
+      installProgress: 10,
+      installMessage:
+        'Đã khôi phục thế giới từ Google Drive — đang tự động tải lõi máy chủ để sẵn sàng chạy...',
+      startedAt: null,
+      process: null,
+      logs: [],
+      nextLogId: 1,
+      onlinePlayers: [],
+      memoryMb: 0,
+      cpuPercent: 0,
+      diskMb: Math.round((getDirectorySizeBytes(serverDir) / (1024 * 1024)) * 10) / 10,
+      lastCpuSample: null,
+      taskTimers: new Map(),
+    };
+
+    this.servers.set(id, state);
+    this.saveMeta(state);
+    this.rebuildTaskTimers(state);
+    this.appendLog(
+      state,
+      `Đã nhập bản sao lưu từ Google Drive cho máy chủ "${name}" (ID: ${id}). Đang tải lõi máy chủ...`,
+      'system'
+    );
+    this.emitState(state);
+
+    if (engine === 'bedrock') {
+      void this.installBedrockBinary(state);
+    } else {
+      void this.installJavaPaperServer(state);
+    }
+
+    return this.toSummary(state);
   }
 
   // --- Scheduled Tasks ---

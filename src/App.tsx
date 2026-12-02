@@ -20,7 +20,6 @@ import {
   AlertCircle,
   Cloud,
 } from 'lucide-react';
-import { onAuthStateChanged, type User } from 'firebase/auth';
 import type {
   ConsoleLine,
   PlayitTunnelInfo,
@@ -39,7 +38,13 @@ import {
   type AuthUserInfo,
   type SystemInfo,
 } from './lib/api';
-import { auth, logCloudActivity, signOutFirebase } from './lib/firebase';
+import {
+  auth,
+  logCloudActivity,
+  onAuthStateChanged,
+  signOutFirebase,
+  type User,
+} from './lib/firebase';
 import { AuthGate } from './components/AuthGate';
 import { CreateServerModal } from './components/CreateServerModal';
 import { ConsoleView } from './components/ConsoleView';
@@ -50,6 +55,7 @@ import { PacksView } from './components/PacksView';
 import { BackupsTasksView } from './components/BackupsTasksView';
 import { GitHubActionsView } from './components/GitHubActionsView';
 import { CloudSyncView } from './components/CloudSyncView';
+import { GoogleDriveBackupPanel } from './components/GoogleDriveBackupPanel';
 
 type TabId =
   | 'console'
@@ -99,6 +105,7 @@ const ENGINE_LABEL: Record<ServerEngine, string> = {
 
 export default function App() {
   const [authChecked, setAuthChecked] = useState(false);
+  const [hasAnyUser, setHasAnyUser] = useState(false);
   const [currentUser, setCurrentUser] = useState<AuthUserInfo | null>(null);
   const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
   const [systemInfo, setSystemInfo] = useState<SystemInfo | null>(null);
@@ -157,9 +164,12 @@ export default function App() {
     api
       .getSession()
       .then((res) => {
-        if (!cancelled && res.authenticated && res.user) {
-          if (res.token) setSessionToken(res.token);
-          setCurrentUser((prev) => prev ?? res.user);
+        if (!cancelled) {
+          setHasAnyUser(Boolean(res.hasAnyUser));
+          if (res.authenticated && res.user) {
+            if (res.token) setSessionToken(res.token);
+            setCurrentUser((prev) => prev ?? res.user);
+          }
         }
       })
       .catch(() => {
@@ -395,8 +405,10 @@ export default function App() {
   if (!currentUser) {
     return (
       <AuthGate
+        hasAnyUser={hasAnyUser}
         onEmailAuthenticated={(user, token) => {
           setSessionToken(token);
+          setHasAnyUser(true);
           setCurrentUser(user);
         }}
       />
@@ -824,6 +836,19 @@ export default function App() {
                   <span>Xem file GitHub Actions</span>
                 </button>
               </div>
+
+              <div className="mt-8">
+                <GoogleDriveBackupPanel
+                  activeServer={null}
+                  compact
+                  onServerImported={(created) => {
+                    setServers((prev) => [created, ...prev.filter((s) => s.id !== created.id)]);
+                    setSelectedId(created.id);
+                    setActiveTab('console');
+                  }}
+                  onNotify={notify}
+                />
+              </div>
             </div>
           ) : (
             <>
@@ -873,6 +898,11 @@ export default function App() {
                       prev.map((s) => (s.id === selectedServer.id ? { ...s, tasks } : s))
                     )
                   }
+                  onServerImported={(created) => {
+                    setServers((prev) => [created, ...prev.filter((s) => s.id !== created.id)]);
+                    setSelectedId(created.id);
+                    setActiveTab('console');
+                  }}
                   onNotify={notify}
                 />
               )}

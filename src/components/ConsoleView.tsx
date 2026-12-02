@@ -458,6 +458,19 @@ export function ConsoleView({
     }
   };
 
+  const handleResetPlayit = async () => {
+    setPlayitBusy(true);
+    try {
+      const res = await api.resetPlayit();
+      onPlayitUpdated(res.playit);
+      onNotify('Đã xóa khóa Playit.gg cũ. Bấm Bật Playit.gg để tạo link liên kết mới.', 'success');
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Không thể đặt lại khóa Playit.gg.', 'error');
+    } finally {
+      setPlayitBusy(false);
+    }
+  };
+
   const handleTestConnection = async () => {
     if (!primaryHost) {
       onNotify('Chưa có địa chỉ công khai để kiểm tra. Hãy bật Playit.gg hoặc nhập IP thật.', 'error');
@@ -786,6 +799,15 @@ export function ConsoleView({
                 <button
                   type="button"
                   disabled={playitBusy}
+                  onClick={() => void handleResetPlayit()}
+                  title="Xóa khóa Playit.gg đã lưu để liên kết lại từ đầu"
+                  className="h-8 px-2.5 rounded-lg border border-white/[0.1] hover:bg-white/[0.06] disabled:opacity-50 text-xs text-slate-300 whitespace-nowrap"
+                >
+                  Đặt lại khóa
+                </button>
+                <button
+                  type="button"
+                  disabled={playitBusy}
                   onClick={() => void handleTogglePlayit()}
                   className={`h-8 px-3.5 rounded-lg text-xs font-medium flex items-center gap-1.5 transition-colors whitespace-nowrap disabled:opacity-50 ${
                     playitActive
@@ -798,6 +820,26 @@ export function ConsoleView({
                 </button>
               </div>
             </div>
+
+            {/* Honest error banner when Playit hits UDP firewall block on Cloud Run or agent limit */}
+            {playit?.status === 'error' && (
+              <div className="p-3 rounded-lg bg-red-500/10 border border-red-500/30 space-y-2">
+                <div className="text-xs text-red-200 leading-relaxed flex items-start gap-2">
+                  <AlertCircle className="w-4 h-4 text-red-400 shrink-0 mt-0.5" />
+                  <span>{playit.lastMessage}</span>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={onOpenGitHubTab}
+                    className="h-8 px-3 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-xs font-medium text-white inline-flex items-center gap-1.5"
+                  >
+                    <ExternalLink className="w-3.5 h-3.5" />
+                    <span>Mở hướng dẫn chạy trên GitHub Actions (có IP thật)</span>
+                  </button>
+                </div>
+              </div>
+            )}
 
             {/* Claim Link when waiting for user to pair agent on playit.gg */}
             {playit?.claimUrl && (

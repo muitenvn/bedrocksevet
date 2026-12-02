@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import type { User } from 'firebase/auth';
+import type { User } from '../lib/firebase';
 import {
   Cloud,
   CloudUpload,

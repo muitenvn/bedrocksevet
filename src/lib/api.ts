@@ -201,9 +201,12 @@ export interface SystemInfo {
 
 export const api = {
   getSession: () =>
-    apiFetch<{ authenticated: boolean; user: AuthUserInfo | null; token?: string }>(
-      '/api/auth/session'
-    ),
+    apiFetch<{
+      authenticated: boolean;
+      user: AuthUserInfo | null;
+      token?: string;
+      hasAnyUser?: boolean;
+    }>('/api/auth/session'),
   registerEmail: (email: string, password: string, name?: string) =>
     apiFetch<{ user: AuthUserInfo; token: string }>('/api/auth/register', {
       method: 'POST',
@@ -225,6 +228,8 @@ export const api = {
     apiFetch<{ playit: PlayitTunnelInfo }>('/api/playit/start', { method: 'POST' }),
   stopPlayit: () =>
     apiFetch<{ playit: PlayitTunnelInfo }>('/api/playit/stop', { method: 'POST' }),
+  resetPlayit: () =>
+    apiFetch<{ playit: PlayitTunnelInfo }>('/api/playit/reset', { method: 'POST' }),
 
   listServers: () => apiFetch<{ servers: ServerSummary[] }>('/api/servers'),
   getServer: (id: string) =>
@@ -434,11 +439,51 @@ export const api = {
       `/api/servers/${encodeURIComponent(id)}/backups/${encodeURIComponent(filename)}/download`,
       filename
     ),
+  downloadBackupBlob: async (id: string, filename: string): Promise<Blob> => {
+    const token = await getFreshIdToken(false);
+    const headers = new Headers();
+    if (token) headers.set('Authorization', `Bearer ${token}`);
+    const targetUrl = resolveApiUrl(
+      `/api/servers/${encodeURIComponent(id)}/backups/${encodeURIComponent(filename)}/download`
+    );
+    const res = await fetch(targetUrl, { headers, credentials: 'include' });
+    if (!res.ok) {
+      throw new Error(`Không thể đọc tệp sao lưu (HTTP ${res.status}).`);
+    }
+    return res.blob();
+  },
   restoreBackup: (id: string, filename: string) =>
     apiFetch<{ restored: boolean }>(
       `/api/servers/${encodeURIComponent(id)}/backups/${encodeURIComponent(filename)}/restore`,
       { method: 'POST' }
     ),
+  restoreBackupFromBlob: (id: string, blob: Blob, sourceLabel: string) => {
+    const fd = new FormData();
+    fd.append('file', blob, sourceLabel.endsWith('.zip') ? sourceLabel : `${sourceLabel}.zip`);
+    fd.append('sourceLabel', sourceLabel);
+    return apiFetch<{ restored: boolean }>(
+      `/api/servers/${encodeURIComponent(id)}/backups/restore-upload`,
+      {
+        method: 'POST',
+        body: fd,
+      }
+    );
+  },
+  importServerFromBackupBlob: (
+    blob: Blob,
+    filename: string,
+    hints?: { serverId?: string; serverName?: string; engine?: ServerEngine }
+  ) => {
+    const fd = new FormData();
+    fd.append('file', blob, filename.endsWith('.zip') ? filename : `${filename}.zip`);
+    if (hints?.serverId) fd.append('serverId', hints.serverId);
+    if (hints?.serverName) fd.append('serverName', hints.serverName);
+    if (hints?.engine) fd.append('engine', hints.engine);
+    return apiFetch<{ server: ServerSummary }>('/api/servers/import-backup', {
+      method: 'POST',
+      body: fd,
+    });
+  },
   deleteBackup: (id: string, filename: string) =>
     apiFetch<{ deleted: boolean }>(
       `/api/servers/${encodeURIComponent(id)}/backups/${encodeURIComponent(filename)}`,

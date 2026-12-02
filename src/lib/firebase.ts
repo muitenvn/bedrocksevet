@@ -1,28 +1,67 @@
-import { initializeApp } from 'firebase/app';
-import { getAuth, GoogleAuthProvider, signInWithPopup, signOut } from 'firebase/auth';
+import { initializeApp } from '@firebase/app';
 import {
-  collection,
-  deleteDoc,
-  doc,
-  getDocFromServer,
-  getFirestore,
-  limit,
-  onSnapshot,
-  orderBy,
-  query,
-  serverTimestamp,
-  setDoc,
-  where,
-  type Timestamp,
-  type Unsubscribe,
-} from 'firebase/firestore';
+  getAuth,
+  GoogleAuthProvider,
+  onAuthStateChanged,
+  signInWithPopup,
+  signOut,
+  type User,
+} from '@firebase/auth';
 import firebaseConfig from '../../firebase-applet-config.json';
 import type { BedrockChannel } from '../../server/types';
 
 const app = initializeApp(firebaseConfig);
-export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
 export const auth = getAuth(app);
+
+export const DRIVE_SCOPES = ['https://www.googleapis.com/auth/drive.file'];
+
 export const googleProvider = new GoogleAuthProvider();
+for (const scope of DRIVE_SCOPES) {
+  googleProvider.addScope(scope);
+}
+export { onAuthStateChanged, type User };
+
+// In-memory only OAuth access token cache for Google Drive (never persisted to localStorage/sessionStorage)
+let cachedDriveAccessToken: string | null = null;
+let cachedDriveTokenExpiresAt = 0;
+const driveTokenListeners = new Set<(connected: boolean) => void>();
+
+function notifyDriveTokenListeners(): void {
+  const connected = Boolean(getDriveAccessToken());
+  for (const fn of driveTokenListeners) {
+    fn(connected);
+  }
+}
+
+export function getDriveAccessToken(): string | null {
+  if (!cachedDriveAccessToken) return null;
+  if (cachedDriveTokenExpiresAt > 0 && Date.now() >= cachedDriveTokenExpiresAt) {
+    cachedDriveAccessToken = null;
+    cachedDriveTokenExpiresAt = 0;
+    return null;
+  }
+  return cachedDriveAccessToken;
+}
+
+export function clearDriveAccessToken(): void {
+  cachedDriveAccessToken = null;
+  cachedDriveTokenExpiresAt = 0;
+  notifyDriveTokenListeners();
+}
+
+export function subscribeDriveTokenChanges(listener: (connected: boolean) => void): () => void {
+  driveTokenListeners.add(listener);
+  return () => {
+    driveTokenListeners.delete(listener);
+  };
+}
+
+// Automatically clear in-memory Drive token when Firebase user signs out
+onAuthStateChanged(auth, (user) => {
+  if (!user && cachedDriveAccessToken) {
+    clearDriveAccessToken();
+  }
+});
 
 export enum OperationType {
   CREATE = 'create',
@@ -33,69 +72,9 @@ export enum OperationType {
   WRITE = 'write',
 }
 
-export interface FirestoreErrorInfo {
-  error: string;
-  operationType: OperationType;
-  path: string | null;
-  authInfo: {
-    userId?: string | null;
-    email?: string | null;
-    emailVerified?: boolean | null;
-    isAnonymous?: boolean | null;
-    tenantId?: string | null;
-    providerInfo?: {
-      providerId?: string | null;
-      email?: string | null;
-    }[];
-  };
+export interface FirestoreTimestampLike {
+  toDate: () => Date;
 }
-
-export function handleFirestoreError(
-  error: unknown,
-  operationType: OperationType,
-  path: string | null
-): never {
-  const errInfo: FirestoreErrorInfo = {
-    error: error instanceof Error ? error.message : String(error),
-    authInfo: {
-      userId: auth.currentUser?.uid,
-      email: auth.currentUser?.email,
-      emailVerified: auth.currentUser?.emailVerified,
-      isAnonymous: auth.currentUser?.isAnonymous,
-      tenantId: auth.currentUser?.tenantId,
-      providerInfo:
-        auth.currentUser?.providerData?.map((provider) => ({
-          providerId: provider.providerId,
-          email: provider.email,
-        })) || [],
-    },
-    operationType,
-    path,
-  };
-  console.error('Firestore Error: ', JSON.stringify(errInfo));
-  throw new Error(JSON.stringify(errInfo));
-}
-
-async function testConnection(): Promise<void> {
-  try {
-    await getDocFromServer(doc(db, 'test', 'connection'));
-  } catch (error) {
-    if (error instanceof Error && error.message.includes('the client is offline')) {
-      console.error('Please check your Firebase configuration.');
-    }
-  }
-}
-void testConnection();
-
-export async function signInWithGoogle() {
-  return signInWithPopup(auth, googleProvider);
-}
-
-export async function signOutFirebase() {
-  return signOut(auth);
-}
-
-// --- Blueprint-Synchronized Entities ---
 
 export interface ServerCloudProfile {
   id: string;
@@ -110,8 +89,8 @@ export interface ServerCloudProfile {
   levelSeed: string;
   port: number;
   notes: string;
-  createdAt?: Timestamp | null;
-  updatedAt?: Timestamp | null;
+  createdAt?: FirestoreTimestampLike | null;
+  updatedAt?: FirestoreTimestampLike | null;
 }
 
 export interface CommandMacro {
@@ -121,8 +100,8 @@ export interface CommandMacro {
   category: 'world' | 'items' | 'players' | 'admin';
   description: string;
   commands: string[];
-  createdAt?: Timestamp | null;
-  updatedAt?: Timestamp | null;
+  createdAt?: FirestoreTimestampLike | null;
+  updatedAt?: FirestoreTimestampLike | null;
 }
 
 export interface ActivityLog {
@@ -131,11 +110,68 @@ export interface ActivityLog {
   serverId: string;
   action: string;
   summary: string;
-  createdAt?: Timestamp | null;
+  createdAt?: FirestoreTimestampLike | null;
 }
+
+export async function signInWithGoogle() {
+  const result = await signInWithPopup(auth, googleProvider);
+  const credential = GoogleAuthProvider.credentialFromResult(result);
+  if (credential?.accessToken) {
+    cachedDriveAccessToken = credential.accessToken;
+    cachedDriveTokenExpiresAt = Date.now() + 55 * 60 * 1000;
+    notifyDriveTokenListeners();
+  }
+  return result;
+}
+
+export async function connectGoogleDrive(): Promise<{ user: User; accessToken: string }> {
+  const driveProvider = new GoogleAuthProvider();
+  for (const scope of DRIVE_SCOPES) {
+    driveProvider.addScope(scope);
+  }
+  driveProvider.setCustomParameters({ prompt: 'consent select_account' });
+  const result = await signInWithPopup(auth, driveProvider);
+  const credential = GoogleAuthProvider.credentialFromResult(result);
+  if (!credential?.accessToken) {
+    throw new Error('Không nhận được quyền truy cập Google Drive từ Google. Vui lòng thử lại.');
+  }
+  cachedDriveAccessToken = credential.accessToken;
+  cachedDriveTokenExpiresAt = Date.now() + 55 * 60 * 1000;
+  notifyDriveTokenListeners();
+  return { user: result.user, accessToken: credential.accessToken };
+}
+
+export async function signOutFirebase() {
+  clearDriveAccessToken();
+  return signOut(auth);
+}
+
+// --- Lightweight Official Firestore REST API v1 Client ---
+// Uses Google's official Firestore REST endpoint with the user's real Firebase Auth ID token
+// (enforces the exact deployed firestore.rules without shipping the 85MB @firebase/firestore SDK).
+
+const PROJECT_ID = firebaseConfig.projectId;
+const DATABASE_ID =
+  (firebaseConfig as { firestoreDatabaseId?: string }).firestoreDatabaseId ||
+  'ai-studio-bedrockhostweb-ab3eb5ce-1d82-4348-9e2e-91f60d77fdd8';
+const DB_RESOURCE_PATH = `projects/${PROJECT_ID}/databases/${DATABASE_ID}/documents`;
+const FIRESTORE_BASE = `https://firestore.googleapis.com/v1/${DB_RESOURCE_PATH}`;
 
 const VALID_ID_REGEX = /^[a-zA-Z0-9_-]{1,128}$/;
 const VALID_SERVER_ID_REGEX = /^[a-z0-9][a-z0-9-_]{1,31}$/;
+
+type RefreshListener = () => void;
+const collectionListeners: Record<string, Set<RefreshListener>> = {
+  serverConfigs: new Set(),
+  commandMacros: new Set(),
+  activityLogs: new Set(),
+};
+
+function notifyCollection(col: 'serverConfigs' | 'commandMacros' | 'activityLogs'): void {
+  for (const fn of collectionListeners[col]) {
+    fn();
+  }
+}
 
 function makeSafeDocId(prefix: string): string {
   const rand = Math.random().toString(36).slice(2, 10);
@@ -143,34 +179,217 @@ function makeSafeDocId(prefix: string): string {
   return id.slice(0, 64);
 }
 
+interface FirestoreRestValue {
+  stringValue?: string;
+  integerValue?: string;
+  booleanValue?: boolean;
+  timestampValue?: string;
+  arrayValue?: { values?: FirestoreRestValue[] };
+}
+
+interface FirestoreRestDoc {
+  name: string;
+  fields?: Record<string, FirestoreRestValue>;
+}
+
+function parseTimestamp(val?: FirestoreRestValue): FirestoreTimestampLike | null {
+  if (!val?.timestampValue) return null;
+  const iso = val.timestampValue;
+  return { toDate: () => new Date(iso) };
+}
+
+function strVal(v?: FirestoreRestValue): string {
+  return typeof v?.stringValue === 'string' ? v.stringValue : '';
+}
+
+function intVal(v?: FirestoreRestValue, fallback = 0): number {
+  const n = Number(v?.integerValue);
+  return Number.isFinite(n) ? n : fallback;
+}
+
+function boolVal(v?: FirestoreRestValue, fallback = false): boolean {
+  return typeof v?.booleanValue === 'boolean' ? v.booleanValue : fallback;
+}
+
+function docIdFromName(name: string): string {
+  const parts = name.split('/');
+  return parts[parts.length - 1] || '';
+}
+
+async function firestoreRequest<T>(
+  url: string,
+  init: RequestInit,
+  operationType: OperationType,
+  path: string
+): Promise<T> {
+  const user = auth.currentUser;
+  if (!user) {
+    throw new Error('Vui lòng đăng nhập Google để đồng bộ với Firebase.');
+  }
+  const token = await user.getIdToken();
+  const headers = new Headers(init.headers);
+  headers.set('Authorization', `Bearer ${token}`);
+  if (init.body && !headers.has('Content-Type')) {
+    headers.set('Content-Type', 'application/json');
+  }
+  const res = await fetch(url, { ...init, headers });
+  const text = await res.text();
+  let json: unknown = {};
+  if (text) {
+    try {
+      json = JSON.parse(text);
+    } catch {
+      json = { error: { message: text } };
+    }
+  }
+  if (!res.ok) {
+    const errMsg =
+      typeof json === 'object' &&
+      json &&
+      'error' in json &&
+      typeof (json as { error?: { message?: string } }).error?.message === 'string'
+        ? (json as { error: { message: string } }).error.message
+        : `Lỗi Firebase (${operationType} ${path}: HTTP ${res.status})`;
+    throw new Error(errMsg);
+  }
+  return json as T;
+}
+
+async function runOwnerQuery(
+  collectionId: string,
+  uid: string,
+  orderByField: string,
+  maxItems: number
+): Promise<FirestoreRestDoc[]> {
+  const rows = await firestoreRequest<Array<{ document?: FirestoreRestDoc }>>(
+    `${FIRESTORE_BASE}:runQuery`,
+    {
+      method: 'POST',
+      body: JSON.stringify({
+        structuredQuery: {
+          from: [{ collectionId }],
+          where: {
+            fieldFilter: {
+              field: { fieldPath: 'ownerId' },
+              op: 'EQUAL',
+              value: { stringValue: uid },
+            },
+          },
+          orderBy: [{ field: { fieldPath: orderByField }, direction: 'DESCENDING' }],
+          limit: maxItems,
+        },
+      }),
+    },
+    OperationType.LIST,
+    collectionId
+  );
+
+  return rows.map((r) => r.document).filter((d): d is FirestoreRestDoc => Boolean(d?.name));
+}
+
+async function createDocWithServerTimestamps(
+  collectionId: string,
+  docId: string,
+  fields: Record<string, FirestoreRestValue>,
+  timestampFields: string[]
+): Promise<void> {
+  const docName = `${DB_RESOURCE_PATH}/${collectionId}/${docId}`;
+  await firestoreRequest(
+    `${FIRESTORE_BASE}:commit`,
+    {
+      method: 'POST',
+      body: JSON.stringify({
+        writes: [
+          {
+            update: {
+              name: docName,
+              fields,
+            },
+            updateTransforms: timestampFields.map((fieldPath) => ({
+              fieldPath,
+              setToServerValue: 'REQUEST_TIME',
+            })),
+          },
+        ],
+      }),
+    },
+    OperationType.CREATE,
+    `${collectionId}/${docId}`
+  );
+}
+
+async function deleteFirestoreDoc(collectionId: string, docId: string): Promise<void> {
+  await firestoreRequest(
+    `${FIRESTORE_BASE}/${collectionId}/${encodeURIComponent(docId)}`,
+    { method: 'DELETE' },
+    OperationType.DELETE,
+    `${collectionId}/${docId}`
+  );
+}
+
+function makePolledSubscription<T>(
+  collectionId: 'serverConfigs' | 'commandMacros' | 'activityLogs',
+  fetcher: () => Promise<T[]>,
+  onData: (items: T[]) => void,
+  onError?: (err: Error) => void
+): () => void {
+  let active = true;
+  const load = () => {
+    void fetcher()
+      .then((items) => {
+        if (active) onData(items);
+      })
+      .catch((err) => {
+        if (active) onError?.(err instanceof Error ? err : new Error(String(err)));
+      });
+  };
+
+  collectionListeners[collectionId].add(load);
+  load();
+  const timer = window.setInterval(load, 25000);
+
+  return () => {
+    active = false;
+    collectionListeners[collectionId].delete(load);
+    window.clearInterval(timer);
+  };
+}
+
 export function subscribeServerCloudProfiles(
   uid: string,
   onData: (items: ServerCloudProfile[]) => void,
   onError?: (err: Error) => void
-): Unsubscribe {
-  const colPath = 'serverConfigs';
-  const q = query(
-    collection(db, colPath),
-    where('ownerId', '==', uid),
-    orderBy('updatedAt', 'desc'),
-    limit(50)
-  );
-  return onSnapshot(
-    q,
-    (snap) => {
-      const items: ServerCloudProfile[] = snap.docs.map((d) => ({
-        id: d.id,
-        ...(d.data() as Omit<ServerCloudProfile, 'id'>),
-      }));
-      onData(items);
+): () => void {
+  return makePolledSubscription(
+    'serverConfigs',
+    async () => {
+      const docs = await runOwnerQuery('serverConfigs', uid, 'updatedAt', 50);
+      return docs.map((d) => {
+        const f = d.fields || {};
+        return {
+          id: docIdFromName(d.name),
+          ownerId: strVal(f.ownerId),
+          serverId: strVal(f.serverId),
+          name: strVal(f.name),
+          channel: (strVal(f.channel) === 'preview' ? 'preview' : 'release') as BedrockChannel,
+          gamemode: (['survival', 'creative', 'adventure'].includes(strVal(f.gamemode))
+            ? strVal(f.gamemode)
+            : 'survival') as 'survival' | 'creative' | 'adventure',
+          difficulty: (['peaceful', 'easy', 'normal', 'hard'].includes(strVal(f.difficulty))
+            ? strVal(f.difficulty)
+            : 'normal') as 'peaceful' | 'easy' | 'normal' | 'hard',
+          maxPlayers: intVal(f.maxPlayers, 10),
+          allowCheats: boolVal(f.allowCheats, true),
+          levelSeed: strVal(f.levelSeed),
+          port: intVal(f.port, 19132),
+          notes: strVal(f.notes),
+          createdAt: parseTimestamp(f.createdAt),
+          updatedAt: parseTimestamp(f.updatedAt),
+        };
+      });
     },
-    (error) => {
-      try {
-        handleFirestoreError(error, OperationType.LIST, colPath);
-      } catch (e) {
-        onError?.(e instanceof Error ? e : new Error(String(e)));
-      }
-    }
+    onData,
+    onError
   );
 }
 
@@ -195,73 +414,75 @@ export async function saveServerCloudProfile(input: {
   }
 
   const docId = makeSafeDocId(`srv_${cleanServerId}`);
-  const docPath = `serverConfigs/${docId}`;
-  const payload = {
-    ownerId: user.uid,
-    serverId: cleanServerId,
-    name: input.name.trim().slice(0, 64) || cleanServerId,
-    channel: input.channel === 'preview' ? 'preview' : 'release',
-    gamemode: ['survival', 'creative', 'adventure'].includes(input.gamemode)
-      ? input.gamemode
-      : 'survival',
-    difficulty: ['peaceful', 'easy', 'normal', 'hard'].includes(input.difficulty)
-      ? input.difficulty
-      : 'normal',
-    maxPlayers: Math.max(1, Math.min(100, Math.floor(Number(input.maxPlayers) || 10))),
-    allowCheats: Boolean(input.allowCheats),
-    levelSeed: input.levelSeed.trim().slice(0, 64),
-    port: Math.max(1024, Math.min(65530, Math.floor(Number(input.port) || 19132))),
-    notes: input.notes.trim().slice(0, 500),
-    createdAt: serverTimestamp(),
-    updatedAt: serverTimestamp(),
-  };
+  await createDocWithServerTimestamps(
+    'serverConfigs',
+    docId,
+    {
+      ownerId: { stringValue: user.uid },
+      serverId: { stringValue: cleanServerId },
+      name: { stringValue: input.name.trim().slice(0, 64) || cleanServerId },
+      channel: { stringValue: input.channel === 'preview' ? 'preview' : 'release' },
+      gamemode: {
+        stringValue: ['survival', 'creative', 'adventure'].includes(input.gamemode)
+          ? input.gamemode
+          : 'survival',
+      },
+      difficulty: {
+        stringValue: ['peaceful', 'easy', 'normal', 'hard'].includes(input.difficulty)
+          ? input.difficulty
+          : 'normal',
+      },
+      maxPlayers: {
+        integerValue: String(Math.max(1, Math.min(100, Math.floor(Number(input.maxPlayers) || 10)))),
+      },
+      allowCheats: { booleanValue: Boolean(input.allowCheats) },
+      levelSeed: { stringValue: input.levelSeed.trim().slice(0, 64) },
+      port: {
+        integerValue: String(Math.max(1024, Math.min(65530, Math.floor(Number(input.port) || 19132)))),
+      },
+      notes: { stringValue: input.notes.trim().slice(0, 500) },
+    },
+    ['createdAt', 'updatedAt']
+  );
 
-  try {
-    await setDoc(doc(db, 'serverConfigs', docId), payload);
-    return docId;
-  } catch (error) {
-    handleFirestoreError(error, OperationType.CREATE, docPath);
-  }
+  notifyCollection('serverConfigs');
+  return docId;
 }
 
 export async function deleteServerCloudProfile(configId: string): Promise<void> {
   if (!VALID_ID_REGEX.test(configId)) throw new Error('Mã cấu hình không hợp lệ.');
-  const docPath = `serverConfigs/${configId}`;
-  try {
-    await deleteDoc(doc(db, 'serverConfigs', configId));
-  } catch (error) {
-    handleFirestoreError(error, OperationType.DELETE, docPath);
-  }
+  await deleteFirestoreDoc('serverConfigs', configId);
+  notifyCollection('serverConfigs');
 }
 
 export function subscribeCommandMacros(
   uid: string,
   onData: (items: CommandMacro[]) => void,
   onError?: (err: Error) => void
-): Unsubscribe {
-  const colPath = 'commandMacros';
-  const q = query(
-    collection(db, colPath),
-    where('ownerId', '==', uid),
-    orderBy('updatedAt', 'desc'),
-    limit(50)
-  );
-  return onSnapshot(
-    q,
-    (snap) => {
-      const items: CommandMacro[] = snap.docs.map((d) => ({
-        id: d.id,
-        ...(d.data() as Omit<CommandMacro, 'id'>),
-      }));
-      onData(items);
+): () => void {
+  return makePolledSubscription(
+    'commandMacros',
+    async () => {
+      const docs = await runOwnerQuery('commandMacros', uid, 'updatedAt', 50);
+      return docs.map((d) => {
+        const f = d.fields || {};
+        const cmdValues = f.commands?.arrayValue?.values || [];
+        return {
+          id: docIdFromName(d.name),
+          ownerId: strVal(f.ownerId),
+          name: strVal(f.name),
+          category: (['world', 'items', 'players', 'admin'].includes(strVal(f.category))
+            ? strVal(f.category)
+            : 'admin') as CommandMacro['category'],
+          description: strVal(f.description),
+          commands: cmdValues.map((v) => strVal(v)).filter(Boolean),
+          createdAt: parseTimestamp(f.createdAt),
+          updatedAt: parseTimestamp(f.updatedAt),
+        };
+      });
     },
-    (error) => {
-      try {
-        handleFirestoreError(error, OperationType.LIST, colPath);
-      } catch (e) {
-        onError?.(e instanceof Error ? e : new Error(String(e)));
-      }
-    }
+    onData,
+    onError
   );
 }
 
@@ -284,65 +505,60 @@ export async function createCommandMacro(input: {
   }
 
   const docId = makeSafeDocId('macro');
-  const docPath = `commandMacros/${docId}`;
-  const payload = {
-    ownerId: user.uid,
-    name: input.name.trim().slice(0, 64) || 'Macro mới',
-    category: ['world', 'items', 'players', 'admin'].includes(input.category)
-      ? input.category
-      : 'admin',
-    description: input.description.trim().slice(0, 240),
-    commands: cleanedCommands,
-    createdAt: serverTimestamp(),
-    updatedAt: serverTimestamp(),
-  };
+  await createDocWithServerTimestamps(
+    'commandMacros',
+    docId,
+    {
+      ownerId: { stringValue: user.uid },
+      name: { stringValue: input.name.trim().slice(0, 64) || 'Macro mới' },
+      category: {
+        stringValue: ['world', 'items', 'players', 'admin'].includes(input.category)
+          ? input.category
+          : 'admin',
+      },
+      description: { stringValue: input.description.trim().slice(0, 240) },
+      commands: {
+        arrayValue: {
+          values: cleanedCommands.map((cmd) => ({ stringValue: cmd })),
+        },
+      },
+    },
+    ['createdAt', 'updatedAt']
+  );
 
-  try {
-    await setDoc(doc(db, 'commandMacros', docId), payload);
-    return docId;
-  } catch (error) {
-    handleFirestoreError(error, OperationType.CREATE, docPath);
-  }
+  notifyCollection('commandMacros');
+  return docId;
 }
 
 export async function deleteCommandMacro(macroId: string): Promise<void> {
   if (!VALID_ID_REGEX.test(macroId)) throw new Error('Mã macro không hợp lệ.');
-  const docPath = `commandMacros/${macroId}`;
-  try {
-    await deleteDoc(doc(db, 'commandMacros', macroId));
-  } catch (error) {
-    handleFirestoreError(error, OperationType.DELETE, docPath);
-  }
+  await deleteFirestoreDoc('commandMacros', macroId);
+  notifyCollection('commandMacros');
 }
 
 export function subscribeActivityLogs(
   uid: string,
   onData: (items: ActivityLog[]) => void,
   onError?: (err: Error) => void
-): Unsubscribe {
-  const colPath = 'activityLogs';
-  const q = query(
-    collection(db, colPath),
-    where('ownerId', '==', uid),
-    orderBy('createdAt', 'desc'),
-    limit(30)
-  );
-  return onSnapshot(
-    q,
-    (snap) => {
-      const items: ActivityLog[] = snap.docs.map((d) => ({
-        id: d.id,
-        ...(d.data() as Omit<ActivityLog, 'id'>),
-      }));
-      onData(items);
+): () => void {
+  return makePolledSubscription(
+    'activityLogs',
+    async () => {
+      const docs = await runOwnerQuery('activityLogs', uid, 'createdAt', 30);
+      return docs.map((d) => {
+        const f = d.fields || {};
+        return {
+          id: docIdFromName(d.name),
+          ownerId: strVal(f.ownerId),
+          serverId: strVal(f.serverId),
+          action: strVal(f.action),
+          summary: strVal(f.summary),
+          createdAt: parseTimestamp(f.createdAt),
+        };
+      });
     },
-    (error) => {
-      try {
-        handleFirestoreError(error, OperationType.LIST, colPath);
-      } catch (e) {
-        onError?.(e instanceof Error ? e : new Error(String(e)));
-      }
-    }
+    onData,
+    onError
   );
 }
 
@@ -354,18 +570,19 @@ export async function logCloudActivity(
   const user = auth.currentUser;
   if (!user || !user.emailVerified) return;
 
-  const cleanServerId = serverId.toLowerCase().replace(/[^a-z0-9-_]/g, '').slice(0, 32) || 'panel';
+  const cleanServerId =
+    serverId.toLowerCase().replace(/[^a-z0-9-_]/g, '').slice(0, 32) || 'panel';
   const docId = makeSafeDocId('log');
-  const docPath = `activityLogs/${docId}`;
-  try {
-    await setDoc(doc(db, 'activityLogs', docId), {
-      ownerId: user.uid,
-      serverId: cleanServerId,
-      action: action.trim().slice(0, 48) || 'event',
-      summary: summary.trim().slice(0, 240) || action,
-      createdAt: serverTimestamp(),
-    });
-  } catch (error) {
-    handleFirestoreError(error, OperationType.CREATE, docPath);
-  }
+  await createDocWithServerTimestamps(
+    'activityLogs',
+    docId,
+    {
+      ownerId: { stringValue: user.uid },
+      serverId: { stringValue: cleanServerId },
+      action: { stringValue: action.trim().slice(0, 48) || 'event' },
+      summary: { stringValue: summary.trim().slice(0, 240) || action },
+    },
+    ['createdAt']
+  );
+  notifyCollection('activityLogs');
 }
