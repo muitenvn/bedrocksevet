@@ -35,6 +35,8 @@ import {
   getWebSocketUrl,
   isGitHubPagesHost,
   setApiBaseUrl,
+  setSessionToken,
+  type AuthUserInfo,
   type SystemInfo,
 } from './lib/api';
 import { auth, logCloudActivity, signOutFirebase } from './lib/firebase';
@@ -97,6 +99,7 @@ const ENGINE_LABEL: Record<ServerEngine, string> = {
 
 export default function App() {
   const [authChecked, setAuthChecked] = useState(false);
+  const [currentUser, setCurrentUser] = useState<AuthUserInfo | null>(null);
   const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
   const [systemInfo, setSystemInfo] = useState<SystemInfo | null>(null);
   const [playit, setPlayit] = useState<PlayitTunnelInfo | null>(null);
@@ -126,23 +129,54 @@ export default function App() {
     }, 4500);
   }, []);
 
-  // 1. Observe Google Sign-In state via Firebase Auth (persisted automatically)
+  // 1. Restore saved session (HttpOnly cookie for Gmail+Password OR Firebase Google Sign-In)
   useEffect(() => {
-    const unsubFirebase = onAuthStateChanged(auth, (u) => {
-      setFirebaseUser(u);
-      setAuthChecked(true);
-      if (!u) {
-        setServers([]);
-        setSelectedId(null);
-        setLogs([]);
-        setSystemInfo(null);
-        setPlayit(null);
+    let cancelled = false;
+    let firebaseResolved = false;
+    let sessionResolved = false;
+
+    const finishCheckIfReady = () => {
+      if (!cancelled && firebaseResolved && sessionResolved) {
+        setAuthChecked(true);
       }
+    };
+
+    const unsubFirebase = onAuthStateChanged(auth, (u) => {
+      firebaseResolved = true;
+      setFirebaseUser(u);
+      if (u) {
+        setCurrentUser({
+          uid: u.uid,
+          email: u.email || '',
+          name: u.displayName || u.email || 'Tài khoản Google',
+        });
+      }
+      finishCheckIfReady();
     });
-    return () => unsubFirebase();
+
+    api
+      .getSession()
+      .then((res) => {
+        if (!cancelled && res.authenticated && res.user) {
+          if (res.token) setSessionToken(res.token);
+          setCurrentUser((prev) => prev ?? res.user);
+        }
+      })
+      .catch(() => {
+        // ignore network errors during initial probe
+      })
+      .finally(() => {
+        sessionResolved = true;
+        finishCheckIfReady();
+      });
+
+    return () => {
+      cancelled = true;
+      unsubFirebase();
+    };
   }, []);
 
-  // 2. Load initial servers & host system info when signed in with Google
+  // 2. Load initial servers & host system info when signed in
   const refreshAll = useCallback(async () => {
     try {
       const [sysRes, srvRes] = await Promise.all([api.systemInfo(), api.listServers()]);
@@ -160,14 +194,14 @@ export default function App() {
   }, [notify]);
 
   useEffect(() => {
-    if (firebaseUser) {
+    if (currentUser) {
       void refreshAll();
     }
-  }, [firebaseUser, refreshAll]);
+  }, [currentUser, refreshAll]);
 
-  // 3. WebSocket real-time subscription with fresh Firebase ID Token
+  // 3. WebSocket real-time subscription with active session token or Firebase ID Token
   useEffect(() => {
-    if (!firebaseUser) return;
+    if (!currentUser) return;
 
     let closedManually = false;
     let reconnectTimer: number | null = null;
@@ -245,7 +279,7 @@ export default function App() {
       wsRef.current?.close();
       wsRef.current = null;
     };
-  }, [firebaseUser, notify]);
+  }, [currentUser, notify]);
 
   // Subscribe when selected server changes
   useEffect(() => {
@@ -257,7 +291,7 @@ export default function App() {
     const ws = wsRef.current;
     if (ws && ws.readyState === WebSocket.OPEN) {
       ws.send(JSON.stringify({ type: 'subscribe', serverId: selectedId }));
-    } else if (firebaseUser) {
+    } else if (currentUser) {
       api
         .getServer(selectedId)
         .then((res) => {
@@ -267,7 +301,7 @@ export default function App() {
           // ignore
         });
     }
-  }, [selectedId, firebaseUser]);
+  }, [selectedId, currentUser]);
 
   const selectedServer = servers.find((s) => s.id === selectedId) ?? null;
 
@@ -337,19 +371,36 @@ export default function App() {
 
   const handleSignOut = async () => {
     wsRef.current?.close();
-    await signOutFirebase();
+    setSessionToken(null);
+    await api.logout().catch(() => {});
+    if (firebaseUser) {
+      await signOutFirebase().catch(() => {});
+    }
+    setCurrentUser(null);
+    setServers([]);
+    setSelectedId(null);
+    setLogs([]);
+    setSystemInfo(null);
+    setPlayit(null);
   };
 
   if (!authChecked) {
     return (
       <div className="min-h-screen bg-[#0B0F14] flex items-center justify-center text-sm text-slate-400">
-        Đang kiểm tra tài khoản Google...
+        Đang kiểm tra phiên đăng nhập...
       </div>
     );
   }
 
-  if (!firebaseUser) {
-    return <AuthGate />;
+  if (!currentUser) {
+    return (
+      <AuthGate
+        onEmailAuthenticated={(user, token) => {
+          setSessionToken(token);
+          setCurrentUser(user);
+        }}
+      />
+    );
   }
 
   const activeNavMeta = NAV_ITEMS.find((n) => n.id === activeTab) ?? NAV_ITEMS[0];
@@ -575,9 +626,9 @@ export default function App() {
         <div className="pt-2 border-t border-white/[0.06] space-y-2">
           <div className="min-w-0">
             <div className="text-xs font-medium text-slate-200 truncate">
-              {firebaseUser.displayName || 'Tài khoản Google'}
+              {currentUser.name || 'Tài khoản của bạn'}
             </div>
-            <div className="text-[11px] text-slate-500 truncate">{firebaseUser.email}</div>
+            <div className="text-[11px] text-slate-500 truncate">{currentUser.email}</div>
           </div>
           <button
             type="button"
@@ -585,7 +636,7 @@ export default function App() {
             className="w-full h-9 px-3 rounded-lg border border-white/[0.08] hover:bg-white/[0.05] text-xs text-slate-300 flex items-center justify-center gap-1.5 transition-colors"
           >
             <LogOut className="w-3.5 h-3.5" />
-            <span>Đăng xuất Google</span>
+            <span>Đăng xuất</span>
           </button>
         </div>
       </div>

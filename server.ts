@@ -32,11 +32,21 @@ import {
 import {
   CACHE_ROOT,
   type AuthenticatedUser,
+  checkAuthRateLimit,
+  clearAuthFailures,
+  clearSessionCookie,
   ensureDataDirectories,
+  extractBearerToken,
+  issueSessionToken,
+  loginEmailAccount,
+  parseCookieHeader,
+  recordAuthFailure,
+  registerEmailAccount,
   requireGoogleAuth,
   resolveSafePath,
   resolveServerDir,
-  verifyFirebaseIdToken,
+  setSessionCookie,
+  verifyAnyAuthToken,
 } from './server/security.ts';
 import type { ConsoleLine, PlayitTunnelInfo, ServerEngine, ServerSummary } from './server/types.ts';
 
@@ -63,6 +73,7 @@ app.use((req, res, next) => {
   const origin = req.headers.origin;
   if (origin && ALLOWED_CORS_ORIGINS.has(origin)) {
     res.setHeader('Access-Control-Allow-Origin', origin);
+    res.setHeader('Access-Control-Allow-Credentials', 'true');
     res.setHeader('Vary', 'Origin');
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
     res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type');
@@ -98,13 +109,68 @@ function assertOwned(req: express.Request): void {
   bedrockManager.assertUserAccess(req.params.id, user);
 }
 
-// --- Public Health Route ---
+// --- Public Health & Email/Password Auth Routes ---
 
 app.get('/api/health', (_req, res) => {
   res.json({ ok: true, uptimeSec: Math.floor(process.uptime()) });
 });
 
-// --- Google-Authenticated API Routes ---
+app.get('/api/auth/session', async (req, res) => {
+  try {
+    const token = extractBearerToken(req);
+    const user = await verifyAnyAuthToken(token);
+    if (!user) {
+      res.json({ authenticated: false, user: null });
+      return;
+    }
+    const freshToken = issueSessionToken(user);
+    res.json({ authenticated: true, user, token: freshToken });
+  } catch {
+    res.json({ authenticated: false, user: null });
+  }
+});
+
+app.post('/api/auth/register', (req, res) => {
+  const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+  const rateKey = `reg:${req.ip || 'unknown'}:${email}`;
+  try {
+    checkAuthRateLimit(rateKey);
+    const password = typeof req.body?.password === 'string' ? req.body.password : '';
+    const name = typeof req.body?.name === 'string' ? req.body.name : undefined;
+    const user = registerEmailAccount(email, password, name);
+    clearAuthFailures(rateKey);
+    const token = issueSessionToken(user);
+    setSessionCookie(res, token, req);
+    res.status(201).json({ user, token });
+  } catch (err) {
+    recordAuthFailure(rateKey);
+    sendError(res, err, 400);
+  }
+});
+
+app.post('/api/auth/login', (req, res) => {
+  const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+  const rateKey = `login:${req.ip || 'unknown'}:${email}`;
+  try {
+    checkAuthRateLimit(rateKey);
+    const password = typeof req.body?.password === 'string' ? req.body.password : '';
+    const user = loginEmailAccount(email, password);
+    clearAuthFailures(rateKey);
+    const token = issueSessionToken(user);
+    setSessionCookie(res, token, req);
+    res.json({ user, token });
+  } catch (err) {
+    recordAuthFailure(rateKey);
+    sendError(res, err, 401);
+  }
+});
+
+app.post('/api/auth/logout', (req, res) => {
+  clearSessionCookie(res, req);
+  res.json({ ok: true });
+});
+
+// --- Authenticated API Routes (supports Gmail+Password & Google Sign-In) ---
 
 const api = express.Router();
 api.use(requireGoogleAuth);
@@ -664,8 +730,9 @@ httpServer.on('upgrade', (request, socket, head) => {
         socket.destroy();
         return;
       }
-      const token = url.searchParams.get('token');
-      const user = await verifyFirebaseIdToken(token);
+      const cookies = parseCookieHeader(request.headers.cookie);
+      const token = url.searchParams.get('token') || cookies.bf_session || null;
+      const user = await verifyAnyAuthToken(token);
       if (!user) {
         socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
         socket.destroy();

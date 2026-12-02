@@ -75,10 +75,29 @@ function resolveApiUrl(url: string): string {
   return base ? `${base}${url}` : url;
 }
 
+export interface AuthUserInfo {
+  uid: string;
+  email: string;
+  name: string;
+  isBootstrapOwner?: boolean;
+}
+
+let memorySessionToken: string | null = null;
+
+export function setSessionToken(token: string | null): void {
+  memorySessionToken = token;
+}
+
+export function getSessionToken(): string | null {
+  return memorySessionToken;
+}
+
 export async function getFreshIdToken(forceRefresh = false): Promise<string | null> {
   const user = auth.currentUser;
-  if (!user) return null;
-  return user.getIdToken(forceRefresh);
+  if (user) {
+    return user.getIdToken(forceRefresh);
+  }
+  return memorySessionToken;
 }
 
 export async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
@@ -92,7 +111,7 @@ export async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
     if (init?.body && !(init.body instanceof FormData) && !headers.has('Content-Type')) {
       headers.set('Content-Type', 'application/json');
     }
-    return fetch(targetUrl, { ...init, headers });
+    return fetch(targetUrl, { ...init, headers, credentials: 'include' });
   };
 
   let res = await doRequest(false);
@@ -142,7 +161,7 @@ export async function downloadWithAuth(url: string, fallbackFilename: string): P
   const token = await getFreshIdToken(false);
   const headers = new Headers();
   if (token) headers.set('Authorization', `Bearer ${token}`);
-  const res = await fetch(resolveApiUrl(url), { headers });
+  const res = await fetch(resolveApiUrl(url), { headers, credentials: 'include' });
   if (!res.ok) {
     let msg = `Tải xuống thất bại (HTTP ${res.status})`;
     try {
@@ -181,8 +200,22 @@ export interface SystemInfo {
 }
 
 export const api = {
-  getMe: () =>
-    apiFetch<{ user: { uid: string; email: string; name: string } }>('/api/me'),
+  getSession: () =>
+    apiFetch<{ authenticated: boolean; user: AuthUserInfo | null; token?: string }>(
+      '/api/auth/session'
+    ),
+  registerEmail: (email: string, password: string, name?: string) =>
+    apiFetch<{ user: AuthUserInfo; token: string }>('/api/auth/register', {
+      method: 'POST',
+      body: JSON.stringify({ email, password, name }),
+    }),
+  loginEmail: (email: string, password: string) =>
+    apiFetch<{ user: AuthUserInfo; token: string }>('/api/auth/login', {
+      method: 'POST',
+      body: JSON.stringify({ email, password }),
+    }),
+  logout: () => apiFetch<{ ok: boolean }>('/api/auth/logout', { method: 'POST' }),
+  getMe: () => apiFetch<{ user: AuthUserInfo }>('/api/me'),
   systemInfo: () => apiFetch<SystemInfo>('/api/system'),
   getBedrockWorkflow: () =>
     apiFetch<{ path: string; content: string }>('/api/workflows/bedrock'),

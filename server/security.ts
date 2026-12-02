@@ -181,6 +181,317 @@ export async function verifyFirebaseIdToken(
   };
 }
 
+const SESSION_COOKIE_NAME = 'bf_session';
+const SESSION_TTL_SEC = 30 * 24 * 60 * 60; // 30 days
+const AUTH_WINDOW_MS = 10 * 60 * 1000;
+const AUTH_MAX_ATTEMPTS = 8;
+const AUTH_LOCK_MS = 5 * 60 * 1000;
+
+interface StoredEmailUser {
+  uid: string;
+  email: string;
+  name: string;
+  salt: string;
+  passwordHash: string;
+  createdAt: string;
+}
+
+interface RateLimitEntry {
+  attempts: number;
+  firstAttemptAt: number;
+  lockedUntil: number;
+}
+
+const authRateLimits = new Map<string, RateLimitEntry>();
+let cachedSessionSecret: Buffer | null = null;
+
+function getSessionSecret(): Buffer {
+  if (cachedSessionSecret) return cachedSessionSecret;
+  fs.mkdirSync(DATA_ROOT, { recursive: true });
+  const secretPath = path.join(DATA_ROOT, '.session_secret');
+  if (fs.existsSync(secretPath)) {
+    const raw = fs.readFileSync(secretPath, 'utf8').trim();
+    if (raw.length >= 32) {
+      cachedSessionSecret = Buffer.from(raw, 'hex');
+      return cachedSessionSecret;
+    }
+  }
+  const secret = crypto.randomBytes(32);
+  fs.writeFileSync(secretPath, secret.toString('hex'), { mode: 0o600 });
+  cachedSessionSecret = secret;
+  return cachedSessionSecret;
+}
+
+function getUsersFilePath(): string {
+  return path.join(DATA_ROOT, 'users.json');
+}
+
+function readStoredUsers(): StoredEmailUser[] {
+  const filePath = getUsersFilePath();
+  if (!fs.existsSync(filePath)) return [];
+  try {
+    const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8')) as unknown;
+    return Array.isArray(parsed) ? (parsed as StoredEmailUser[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+function writeStoredUsers(users: StoredEmailUser[]): void {
+  fs.mkdirSync(DATA_ROOT, { recursive: true });
+  fs.writeFileSync(getUsersFilePath(), JSON.stringify(users, null, 2), { mode: 0o600 });
+}
+
+function checkAllowedEmail(email: string): void {
+  const allowedEmailsRaw = process.env.PANEL_ALLOWED_EMAILS?.trim();
+  if (!allowedEmailsRaw) return;
+  const allowSet = new Set(
+    allowedEmailsRaw
+      .split(',')
+      .map((e) => e.trim().toLowerCase())
+      .filter(Boolean)
+  );
+  if (allowSet.size > 0 && !allowSet.has(email.toLowerCase())) {
+    throw new Error('Địa chỉ email này chưa nằm trong danh sách được phép truy cập bảng điều khiển.');
+  }
+}
+
+export function checkAuthRateLimit(key: string): void {
+  const now = Date.now();
+  const entry = authRateLimits.get(key);
+  if (!entry) return;
+  if (entry.lockedUntil > now) {
+    const remainSec = Math.ceil((entry.lockedUntil - now) / 1000);
+    throw new Error(`Thử đăng nhập sai quá nhiều lần. Vui lòng chờ ${remainSec} giây rồi thử lại.`);
+  }
+  if (now - entry.firstAttemptAt > AUTH_WINDOW_MS) {
+    authRateLimits.delete(key);
+  }
+}
+
+export function recordAuthFailure(key: string): void {
+  const now = Date.now();
+  const entry = authRateLimits.get(key);
+  if (!entry || now - entry.firstAttemptAt > AUTH_WINDOW_MS) {
+    authRateLimits.set(key, { attempts: 1, firstAttemptAt: now, lockedUntil: 0 });
+    return;
+  }
+  entry.attempts += 1;
+  if (entry.attempts >= AUTH_MAX_ATTEMPTS) {
+    entry.lockedUntil = now + AUTH_LOCK_MS;
+  }
+}
+
+export function clearAuthFailures(key: string): void {
+  authRateLimits.delete(key);
+}
+
+function hashPassword(password: string, saltHex: string): string {
+  return crypto
+    .scryptSync(password, saltHex, 64, { N: 16384, r: 8, p: 1 })
+    .toString('hex');
+}
+
+function normalizeAndValidateEmail(rawEmail: string): string {
+  const email = rawEmail.trim().toLowerCase();
+  if (!email || email.length > 180 || !/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email)) {
+    throw new Error('Địa chỉ Gmail / Email không hợp lệ (ví dụ: tenban@gmail.com).');
+  }
+  return email;
+}
+
+export function registerEmailAccount(
+  rawEmail: string,
+  password: string,
+  rawName?: string
+): AuthenticatedUser {
+  const email = normalizeAndValidateEmail(rawEmail);
+  checkAllowedEmail(email);
+
+  if (typeof password !== 'string' || password.length < 8 || password.length > 128) {
+    throw new Error('Mật khẩu cần dài từ 8 đến 128 ký tự để bảo vệ máy chủ của bạn.');
+  }
+
+  const users = readStoredUsers();
+  if (users.some((u) => u.email === email)) {
+    throw new Error('Gmail này đã được đăng ký rồi. Hãy chuyển sang tab Đăng nhập.');
+  }
+
+  const salt = crypto.randomBytes(16).toString('hex');
+  const passwordHash = hashPassword(password, salt);
+  const uid = `email_${crypto.createHash('sha256').update(email).digest('hex').slice(0, 24)}`;
+  const cleanName =
+    typeof rawName === 'string' && rawName.trim()
+      ? rawName.trim().slice(0, 64)
+      : email.split('@')[0];
+
+  users.push({
+    uid,
+    email,
+    name: cleanName,
+    salt,
+    passwordHash,
+    createdAt: new Date().toISOString(),
+  });
+  writeStoredUsers(users);
+
+  return {
+    uid,
+    email,
+    name: cleanName,
+    isBootstrapOwner: email === BOOTSTRAP_OWNER_EMAIL,
+  };
+}
+
+export function loginEmailAccount(rawEmail: string, password: string): AuthenticatedUser {
+  const email = normalizeAndValidateEmail(rawEmail);
+  checkAllowedEmail(email);
+
+  if (typeof password !== 'string' || password.length === 0 || password.length > 128) {
+    throw new Error('Email hoặc mật khẩu chưa đúng.');
+  }
+
+  const users = readStoredUsers();
+  const found = users.find((u) => u.email === email);
+  if (!found) {
+    throw new Error('Gmail này chưa có tài khoản. Hãy bấm sang tab Tạo tài khoản mới.');
+  }
+
+  const candidateHex = hashPassword(password, found.salt);
+  const a = Buffer.from(candidateHex, 'hex');
+  const b = Buffer.from(found.passwordHash, 'hex');
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+    throw new Error('Mật khẩu chưa đúng. Vui lòng kiểm tra lại.');
+  }
+
+  return {
+    uid: found.uid,
+    email: found.email,
+    name: found.name,
+    isBootstrapOwner: found.email === BOOTSTRAP_OWNER_EMAIL,
+  };
+}
+
+export function issueSessionToken(user: AuthenticatedUser): string {
+  const nowSec = Math.floor(Date.now() / 1000);
+  const payload = {
+    uid: user.uid,
+    email: user.email,
+    name: user.name,
+    iat: nowSec,
+    exp: nowSec + SESSION_TTL_SEC,
+  };
+  const payloadB64 = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+  const sigB64 = crypto
+    .createHmac('sha256', getSessionSecret())
+    .update(`bf_v1.${payloadB64}`)
+    .digest('base64url');
+  return `bf_v1.${payloadB64}.${sigB64}`;
+}
+
+export function verifySessionToken(token: string | undefined | null): AuthenticatedUser | null {
+  if (!token || typeof token !== 'string' || !token.startsWith('bf_v1.')) return null;
+  const parts = token.split('.');
+  if (parts.length !== 3) return null;
+  const [, payloadB64, sigB64] = parts;
+
+  const expectedSig = crypto
+    .createHmac('sha256', getSessionSecret())
+    .update(`bf_v1.${payloadB64}`)
+    .digest();
+  let actualSig: Buffer;
+  try {
+    actualSig = Buffer.from(sigB64, 'base64url');
+  } catch {
+    return null;
+  }
+  if (expectedSig.length !== actualSig.length || !crypto.timingSafeEqual(expectedSig, actualSig)) {
+    return null;
+  }
+
+  try {
+    const payload = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8')) as {
+      uid?: string;
+      email?: string;
+      name?: string;
+      exp?: number;
+    };
+    const nowSec = Math.floor(Date.now() / 1000);
+    if (
+      typeof payload.uid !== 'string' ||
+      typeof payload.email !== 'string' ||
+      typeof payload.exp !== 'number' ||
+      payload.exp <= nowSec
+    ) {
+      return null;
+    }
+    const email = payload.email.toLowerCase();
+    try {
+      checkAllowedEmail(email);
+    } catch {
+      return null;
+    }
+    return {
+      uid: payload.uid,
+      email,
+      name: typeof payload.name === 'string' && payload.name.trim() ? payload.name.trim() : email,
+      isBootstrapOwner: email === BOOTSTRAP_OWNER_EMAIL,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function parseCookieHeader(cookieHeader: string | undefined): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (!cookieHeader) return out;
+  for (const part of cookieHeader.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx <= 0) continue;
+    const key = part.slice(0, idx).trim();
+    const val = part.slice(idx + 1).trim();
+    if (key) {
+      try {
+        out[key] = decodeURIComponent(val);
+      } catch {
+        out[key] = val;
+      }
+    }
+  }
+  return out;
+}
+
+function isSecureRequest(req: Request): boolean {
+  const xfProto = String(req.headers['x-forwarded-proto'] || '').toLowerCase();
+  return req.secure || xfProto.includes('https');
+}
+
+export function setSessionCookie(res: Response, token: string, req: Request): void {
+  const secure = isSecureRequest(req);
+  const parts = [
+    `${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}`,
+    'Path=/',
+    'HttpOnly',
+    `Max-Age=${SESSION_TTL_SEC}`,
+    secure ? 'SameSite=None' : 'SameSite=Lax',
+  ];
+  if (secure) parts.push('Secure');
+  res.setHeader('Set-Cookie', parts.join('; '));
+}
+
+export function clearSessionCookie(res: Response, req: Request): void {
+  const secure = isSecureRequest(req);
+  const parts = [
+    `${SESSION_COOKIE_NAME}=`,
+    'Path=/',
+    'HttpOnly',
+    'Max-Age=0',
+    secure ? 'SameSite=None' : 'SameSite=Lax',
+  ];
+  if (secure) parts.push('Secure');
+  res.setHeader('Set-Cookie', parts.join('; '));
+}
+
 export function extractBearerToken(req: Request): string | null {
   const header = req.headers.authorization;
   if (header && header.startsWith('Bearer ')) {
@@ -189,7 +500,21 @@ export function extractBearerToken(req: Request): string | null {
   if (typeof req.query.token === 'string' && req.query.token.length > 0) {
     return req.query.token;
   }
+  const cookies = parseCookieHeader(req.headers.cookie);
+  if (cookies[SESSION_COOKIE_NAME]) {
+    return cookies[SESSION_COOKIE_NAME];
+  }
   return null;
+}
+
+export async function verifyAnyAuthToken(
+  token: string | undefined | null
+): Promise<AuthenticatedUser | null> {
+  if (!token || typeof token !== 'string') return null;
+  if (token.startsWith('bf_v1.')) {
+    return verifySessionToken(token);
+  }
+  return verifyFirebaseIdToken(token);
 }
 
 export async function requireGoogleAuth(
@@ -198,10 +523,10 @@ export async function requireGoogleAuth(
   next: NextFunction
 ): Promise<void> {
   const token = extractBearerToken(req);
-  const user = await verifyFirebaseIdToken(token);
+  const user = await verifyAnyAuthToken(token);
   if (!user) {
     res.status(401).json({
-      error: 'Phiên đăng nhập Google không hợp lệ hoặc đã hết hạn. Vui lòng đăng nhập lại.',
+      error: 'Phiên đăng nhập không hợp lệ hoặc đã hết hạn. Vui lòng đăng nhập lại.',
     });
     return;
   }
