@@ -45,6 +45,36 @@ ensureDataDirectories();
 const PORT = Number(process.env.PORT) || 3000;
 const app = express();
 app.set('trust proxy', 1);
+
+const ALLOWED_CORS_ORIGINS = new Set<string>([
+  'https://muitenvn.github.io',
+  'http://localhost:3000',
+  'http://localhost:5173',
+]);
+if (process.env.APP_URL?.trim()) {
+  try {
+    ALLOWED_CORS_ORIGINS.add(new URL(process.env.APP_URL.trim()).origin);
+  } catch {
+    // ignore malformed APP_URL
+  }
+}
+
+app.use((req, res, next) => {
+  const origin = req.headers.origin;
+  if (origin && ALLOWED_CORS_ORIGINS.has(origin)) {
+    res.setHeader('Access-Control-Allow-Origin', origin);
+    res.setHeader('Vary', 'Origin');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type');
+    res.setHeader('Access-Control-Expose-Headers', 'Content-Disposition');
+  }
+  if (req.method === 'OPTIONS') {
+    res.status(204).end();
+    return;
+  }
+  next();
+});
+
 app.use(express.json({ limit: '4mb' }));
 
 // Configure Multer for temporary file uploads inside confined cache folder

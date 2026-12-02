@@ -16,6 +16,65 @@ import type {
 } from '../../server/types';
 import { auth } from './firebase';
 
+const BACKEND_URL_STORAGE_KEY = 'bedrockforge_backend_url';
+export const DEFAULT_REMOTE_BACKEND_URL =
+  'https://ais-pre-3tmhdbrs26hnmkhdtfquaj-981705802484.asia-southeast1.run.app';
+
+export function isGitHubPagesHost(): boolean {
+  return (
+    typeof window !== 'undefined' &&
+    window.location.hostname.toLowerCase().endsWith('.github.io')
+  );
+}
+
+export function normalizeBackendUrl(raw: string): string {
+  const trimmed = raw.trim().replace(/\/+$/, '');
+  if (!trimmed) return '';
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Error('Địa chỉ máy chủ backend không hợp lệ (cần bắt đầu bằng https://).');
+  }
+  const isLocal =
+    parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1';
+  if (parsed.protocol !== 'https:' && !(parsed.protocol === 'http:' && isLocal)) {
+    throw new Error('Chỉ chấp nhận địa chỉ máy chủ backend dùng giao thức https://.');
+  }
+  return parsed.origin;
+}
+
+export function getApiBaseUrl(): string {
+  if (!isGitHubPagesHost()) return '';
+  try {
+    const saved = window.localStorage.getItem(BACKEND_URL_STORAGE_KEY);
+    if (saved) return normalizeBackendUrl(saved);
+  } catch {
+    // ignore storage errors
+  }
+  return DEFAULT_REMOTE_BACKEND_URL;
+}
+
+export function setApiBaseUrl(raw: string): string {
+  const clean = normalizeBackendUrl(raw);
+  try {
+    if (clean) {
+      window.localStorage.setItem(BACKEND_URL_STORAGE_KEY, clean);
+    } else {
+      window.localStorage.removeItem(BACKEND_URL_STORAGE_KEY);
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return clean || DEFAULT_REMOTE_BACKEND_URL;
+}
+
+function resolveApiUrl(url: string): string {
+  if (/^https?:\/\//i.test(url)) return url;
+  const base = getApiBaseUrl();
+  return base ? `${base}${url}` : url;
+}
+
 export async function getFreshIdToken(forceRefresh = false): Promise<string | null> {
   const user = auth.currentUser;
   if (!user) return null;
@@ -23,6 +82,7 @@ export async function getFreshIdToken(forceRefresh = false): Promise<string | nu
 }
 
 export async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
+  const targetUrl = resolveApiUrl(url);
   const doRequest = async (forceRefresh: boolean) => {
     const headers = new Headers(init?.headers);
     const token = await getFreshIdToken(forceRefresh);
@@ -32,7 +92,7 @@ export async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
     if (init?.body && !(init.body instanceof FormData) && !headers.has('Content-Type')) {
       headers.set('Content-Type', 'application/json');
     }
-    return fetch(url, { ...init, headers });
+    return fetch(targetUrl, { ...init, headers });
   };
 
   let res = await doRequest(false);
@@ -64,10 +124,17 @@ export async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
 }
 
 export function getWebSocketUrl(token: string, serverId?: string): string {
-  const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
   const params = new URLSearchParams();
   if (token) params.set('token', token);
   if (serverId) params.set('serverId', serverId);
+
+  const base = getApiBaseUrl();
+  if (base) {
+    const parsed = new URL(base);
+    const wsProto = parsed.protocol === 'https:' ? 'wss:' : 'ws:';
+    return `${wsProto}//${parsed.host}/ws?${params.toString()}`;
+  }
+  const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
   return `${proto}//${window.location.host}/ws?${params.toString()}`;
 }
 
@@ -75,7 +142,7 @@ export async function downloadWithAuth(url: string, fallbackFilename: string): P
   const token = await getFreshIdToken(false);
   const headers = new Headers();
   if (token) headers.set('Authorization', `Bearer ${token}`);
-  const res = await fetch(url, { headers });
+  const res = await fetch(resolveApiUrl(url), { headers });
   if (!res.ok) {
     let msg = `Tải xuống thất bại (HTTP ${res.status})`;
     try {

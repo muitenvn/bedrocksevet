@@ -28,7 +28,15 @@ import type {
   ServerStatus,
   ServerSummary,
 } from '../server/types';
-import { api, getFreshIdToken, getWebSocketUrl, type SystemInfo } from './lib/api';
+import {
+  api,
+  getApiBaseUrl,
+  getFreshIdToken,
+  getWebSocketUrl,
+  isGitHubPagesHost,
+  setApiBaseUrl,
+  type SystemInfo,
+} from './lib/api';
 import { auth, logCloudActivity, signOutFirebase } from './lib/firebase';
 import { AuthGate } from './components/AuthGate';
 import { CreateServerModal } from './components/CreateServerModal';
@@ -102,6 +110,8 @@ export default function App() {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [powerBusy, setPowerBusy] = useState(false);
   const [confirmDeleteServer, setConfirmDeleteServer] = useState(false);
+  const [backendUrlInput, setBackendUrlInput] = useState(() => getApiBaseUrl());
+  const [editingBackend, setEditingBackend] = useState(false);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
 
   const wsRef = useRef<WebSocket | null>(null);
@@ -509,6 +519,56 @@ export default function App() {
               Máy chủ web: {systemInfo.cpuCount} CPU · {systemInfo.usedMemMb}/{systemInfo.totalMemMb} MB
             </div>
             <div>{systemInfo.platform}</div>
+          </div>
+        )}
+
+        {isGitHubPagesHost() && (
+          <div className="pt-2 border-t border-white/[0.06] space-y-1.5">
+            <div className="flex items-center justify-between text-[11px] text-slate-400">
+              <span>Máy chủ điều khiển</span>
+              <button
+                type="button"
+                onClick={() => setEditingBackend((v) => !v)}
+                className="text-emerald-400 hover:text-emerald-300"
+              >
+                {editingBackend ? 'Đóng' : 'Đổi link'}
+              </button>
+            </div>
+            {editingBackend ? (
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  try {
+                    const saved = setApiBaseUrl(backendUrlInput);
+                    setBackendUrlInput(saved);
+                    setEditingBackend(false);
+                    notify(`Đã đổi máy chủ điều khiển sang ${saved}`, 'success');
+                    void refreshAll();
+                  } catch (err) {
+                    notify(err instanceof Error ? err.message : 'Link backend không hợp lệ.', 'error');
+                  }
+                }}
+                className="space-y-1.5"
+              >
+                <input
+                  type="url"
+                  value={backendUrlInput}
+                  onChange={(e) => setBackendUrlInput(e.target.value)}
+                  placeholder="https://..."
+                  className="w-full h-8 px-2 rounded bg-[#080B0F] border border-white/[0.1] font-mono text-[11px] text-white"
+                />
+                <button
+                  type="submit"
+                  className="w-full h-7 rounded bg-emerald-600 hover:bg-emerald-500 text-[11px] font-medium text-white"
+                >
+                  Lưu &amp; kết nối lại
+                </button>
+              </form>
+            ) : (
+              <div className="text-[11px] font-mono text-slate-500 truncate" title={backendUrlInput}>
+                {backendUrlInput}
+              </div>
+            )}
           </div>
         )}
 

@@ -19,7 +19,9 @@ export function AuthGate() {
       } else if (code === 'auth/popup-blocked') {
         setError('Trình duyệt đang chặn cửa sổ bật lên (popup). Hãy cho phép popup cho trang này rồi thử lại.');
       } else if (code === 'auth/unauthorized-domain') {
-        setError('Tên miền hiện tại chưa được cấp phép trong Firebase Authentication.');
+        setError(
+          `Tên miền "${window.location.hostname}" chưa được cấp phép trong Firebase. Hãy vào Firebase Console → Authentication → Settings → Authorized domains và thêm "${window.location.hostname}".`
+        );
       } else {
         setError(err instanceof Error ? err.message : 'Đăng nhập Google thất bại.');
       }
