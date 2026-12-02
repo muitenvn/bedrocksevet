@@ -1,4 +1,5 @@
 import 'dotenv/config';
+import crypto from 'node:crypto';
 import express from 'express';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -59,6 +60,7 @@ app.set('trust proxy', 1);
 
 const ALLOWED_CORS_ORIGINS = new Set<string>([
   'https://muitenvn.github.io',
+  'https://bedrockhost-web.ai.studio',
   'http://localhost:3000',
   'http://localhost:5173',
 ]);
@@ -178,6 +180,223 @@ app.post('/api/auth/login', (req, res) => {
 app.post('/api/auth/logout', (req, res) => {
   clearSessionCookie(res, req);
   res.json({ ok: true });
+});
+
+// --- GitHub OAuth (Popup + postMessage flow for AI Studio iframe compatibility) ---
+
+const GITHUB_OAUTH_STATE_TTL_MS = 10 * 60 * 1000;
+const githubOAuthStates = new Map<string, number>();
+
+function pruneGitHubStates(): void {
+  const now = Date.now();
+  for (const [key, expiresAt] of githubOAuthStates.entries()) {
+    if (expiresAt <= now) githubOAuthStates.delete(key);
+  }
+}
+
+function getGitHubCallbackUrl(): string {
+  const rawAppUrl = process.env.APP_URL?.trim();
+  const base =
+    rawAppUrl && /^https?:\/\//i.test(rawAppUrl)
+      ? rawAppUrl.replace(/\/+$/, '')
+      : 'https://bedrockhost-web.ai.studio';
+  return `${base}/auth/github/callback`;
+}
+
+function renderOAuthPopupHtml(payload: Record<string, unknown>, message: string): string {
+  const safeJson = JSON.stringify(payload).replace(/</g, '\\u003c').replace(/>/g, '\\u003e');
+  const safeMsg = message
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+  return `<!doctype html>
+<html lang="vi">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Đăng nhập GitHub - BedrockForge</title>
+    <style>
+      body { font-family: system-ui, sans-serif; background: #0B0F14; color: #E6EDF3; display: flex; align-items: center; justify-content: center; min-height: 100vh; margin: 0; padding: 24px; text-align: center; }
+      .box { max-width: 380px; background: #121821; border: 1px solid rgba(255,255,255,.1); border-radius: 12px; padding: 20px; font-size: 14px; line-height: 1.5; }
+    </style>
+  </head>
+  <body>
+    <div class="box">${safeMsg}</div>
+    <script>
+      (function () {
+        var payload = ${safeJson};
+        if (window.opener) {
+          try { window.opener.postMessage(payload, '*'); } catch (e) {}
+          window.close();
+        } else if (payload.type === 'OAUTH_AUTH_SUCCESS') {
+          window.location.href = '/';
+        }
+      })();
+    </script>
+  </body>
+</html>`;
+}
+
+app.get('/api/auth/github/url', (_req, res) => {
+  const clientId = process.env.GITHUB_CLIENT_ID?.trim();
+  const clientSecret = process.env.GITHUB_CLIENT_SECRET?.trim();
+  const redirectUri = getGitHubCallbackUrl();
+
+  if (!clientId || !clientSecret) {
+    res.status(503).json({
+      error: `Chưa cấu hình đăng nhập GitHub (cần thêm GITHUB_CLIENT_ID và GITHUB_CLIENT_SECRET trong AI Studio với Callback URL: ${redirectUri}).`,
+      redirectUri,
+    });
+    return;
+  }
+
+  pruneGitHubStates();
+  const state = crypto.randomBytes(24).toString('hex');
+  githubOAuthStates.set(state, Date.now() + GITHUB_OAUTH_STATE_TTL_MS);
+
+  const params = new URLSearchParams({
+    client_id: clientId,
+    redirect_uri: redirectUri,
+    scope: 'read:user user:email',
+    state,
+  });
+
+  res.json({
+    url: `https://github.com/login/oauth/authorize?${params.toString()}`,
+    redirectUri,
+  });
+});
+
+async function handleGitHubCallback(req: express.Request, res: express.Response): Promise<void> {
+  const code = typeof req.query.code === 'string' ? req.query.code.trim() : '';
+  const state = typeof req.query.state === 'string' ? req.query.state.trim() : '';
+  const oauthErr = typeof req.query.error === 'string' ? req.query.error.trim() : '';
+
+  if (oauthErr) {
+    res.status(400).send(
+      renderOAuthPopupHtml(
+        { type: 'OAUTH_AUTH_ERROR', error: 'Bạn đã hủy đăng nhập GitHub.' },
+        'Bạn đã hủy đăng nhập GitHub. Cửa sổ này sẽ tự đóng.'
+      )
+    );
+    return;
+  }
+
+  pruneGitHubStates();
+  if (!code || !state || !githubOAuthStates.has(state)) {
+    res.status(400).send(
+      renderOAuthPopupHtml(
+        { type: 'OAUTH_AUTH_ERROR', error: 'Phiên xác thực GitHub không hợp lệ hoặc đã hết hạn.' },
+        'Phiên xác thực GitHub không hợp lệ hoặc đã hết hạn. Vui lòng thử lại.'
+      )
+    );
+    return;
+  }
+  githubOAuthStates.delete(state);
+
+  const clientId = process.env.GITHUB_CLIENT_ID?.trim();
+  const clientSecret = process.env.GITHUB_CLIENT_SECRET?.trim();
+  if (!clientId || !clientSecret) {
+    res.status(503).send(
+      renderOAuthPopupHtml(
+        { type: 'OAUTH_AUTH_ERROR', error: 'Thiếu cấu hình GITHUB_CLIENT_ID / GITHUB_CLIENT_SECRET.' },
+        'Máy chủ chưa cấu hình GitHub OAuth.'
+      )
+    );
+    return;
+  }
+
+  try {
+    const tokenRes = await fetch('https://github.com/login/oauth/access_token', {
+      method: 'POST',
+      headers: {
+        Accept: 'application/json',
+        'Content-Type': 'application/json',
+        'User-Agent': 'BedrockForge/1.0',
+      },
+      body: JSON.stringify({
+        client_id: clientId,
+        client_secret: clientSecret,
+        code,
+        redirect_uri: getGitHubCallbackUrl(),
+      }),
+    });
+    const tokenData = (await tokenRes.json()) as {
+      access_token?: string;
+      error_description?: string;
+    };
+    if (!tokenRes.ok || !tokenData.access_token) {
+      throw new Error(tokenData.error_description || 'Không thể đổi mã xác thực từ GitHub.');
+    }
+
+    const ghHeaders = {
+      Authorization: `Bearer ${tokenData.access_token}`,
+      Accept: 'application/vnd.github+json',
+      'User-Agent': 'BedrockForge/1.0',
+    };
+
+    const userRes = await fetch('https://api.github.com/user', { headers: ghHeaders });
+    if (!userRes.ok) {
+      throw new Error(`Không thể đọc thông tin tài khoản GitHub (HTTP ${userRes.status}).`);
+    }
+    const ghUser = (await userRes.json()) as {
+      id?: number;
+      login?: string;
+      name?: string | null;
+      email?: string | null;
+    };
+    if (!ghUser.id || !ghUser.login) {
+      throw new Error('Dữ liệu tài khoản GitHub không hợp lệ.');
+    }
+
+    let resolvedEmail = (ghUser.email || '').trim().toLowerCase();
+    if (!resolvedEmail) {
+      const emailsRes = await fetch('https://api.github.com/user/emails', { headers: ghHeaders });
+      if (emailsRes.ok) {
+        const emails = (await emailsRes.json()) as Array<{
+          email?: string;
+          primary?: boolean;
+          verified?: boolean;
+        }>;
+        const primaryVerified =
+          emails.find((e) => e.primary && e.verified && e.email) ??
+          emails.find((e) => e.verified && e.email);
+        if (primaryVerified?.email) {
+          resolvedEmail = primaryVerified.email.trim().toLowerCase();
+        }
+      }
+    }
+    if (!resolvedEmail) {
+      resolvedEmail = `${ghUser.login.toLowerCase()}@users.noreply.github.com`;
+    }
+
+    const user = {
+      uid: `github_${ghUser.id}`,
+      email: resolvedEmail,
+      name: (ghUser.name || ghUser.login).trim().slice(0, 64),
+      isBootstrapOwner:
+        resolvedEmail === 'nguyenhphuc956@gmail.com' || ghUser.login.toLowerCase() === 'muitenvn',
+    };
+
+    const token = issueSessionToken(user);
+    setSessionCookie(res, token, req);
+
+    res.send(
+      renderOAuthPopupHtml(
+        { type: 'OAUTH_AUTH_SUCCESS', provider: 'github', user, token },
+        'Đăng nhập GitHub thành công! Cửa sổ này sẽ tự động đóng...'
+      )
+    );
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Đăng nhập GitHub thất bại.';
+    res.status(400).send(
+      renderOAuthPopupHtml({ type: 'OAUTH_AUTH_ERROR', error: msg }, msg)
+    );
+  }
+}
+
+app.get(['/auth/github/callback', '/auth/github/callback/'], (req, res) => {
+  void handleGitHubCallback(req, res);
 });
 
 // --- Authenticated API Routes (supports Gmail+Password & Google Sign-In) ---

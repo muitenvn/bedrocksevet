@@ -17,8 +17,7 @@ import type {
 import { auth } from './firebase';
 
 const BACKEND_URL_STORAGE_KEY = 'bedrockforge_backend_url';
-export const DEFAULT_REMOTE_BACKEND_URL =
-  'https://ais-pre-3tmhdbrs26hnmkhdtfquaj-981705802484.asia-southeast1.run.app';
+export const DEFAULT_REMOTE_BACKEND_URL = 'https://bedrockhost-web.ai.studio';
 
 export function isGitHubPagesHost(): boolean {
   return (
@@ -48,7 +47,14 @@ export function getApiBaseUrl(): string {
   if (!isGitHubPagesHost()) return '';
   try {
     const saved = window.localStorage.getItem(BACKEND_URL_STORAGE_KEY);
-    if (saved) return normalizeBackendUrl(saved);
+    if (saved) {
+      const normalized = normalizeBackendUrl(saved);
+      if (normalized.includes('ais-pre-3tmhdbrs26hnmkhdtfquaj')) {
+        window.localStorage.setItem(BACKEND_URL_STORAGE_KEY, DEFAULT_REMOTE_BACKEND_URL);
+        return DEFAULT_REMOTE_BACKEND_URL;
+      }
+      return normalized;
+    }
   } catch {
     // ignore storage errors
   }
@@ -218,6 +224,8 @@ export const api = {
       body: JSON.stringify({ email, password }),
     }),
   logout: () => apiFetch<{ ok: boolean }>('/api/auth/logout', { method: 'POST' }),
+  getGitHubAuthUrl: () =>
+    apiFetch<{ url: string; redirectUri: string }>('/api/auth/github/url'),
   getMe: () => apiFetch<{ user: AuthUserInfo }>('/api/me'),
   systemInfo: () => apiFetch<SystemInfo>('/api/system'),
   getBedrockWorkflow: () =>

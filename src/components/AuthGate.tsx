@@ -8,6 +8,14 @@ interface AuthGateProps {
   onEmailAuthenticated: (user: AuthUserInfo, token: string) => void;
 }
 
+function normalizeAuthError(err: unknown): string {
+  const raw = err instanceof Error ? err.message : '';
+  if (/failed to fetch|networkerror|load failed/i.test(raw)) {
+    return 'Không kết nối được tới máy chủ đăng nhập. Nếu bạn đang mở trên GitHub Pages, hãy mở trực tiếp https://bedrockhost-web.ai.studio để dùng đầy đủ tính năng.';
+  }
+  return raw || 'Không thể kết nối máy chủ đăng nhập. Vui lòng thử lại.';
+}
+
 export function AuthGate({ hasAnyUser, onEmailAuthenticated }: AuthGateProps) {
   const [mode, setMode] = useState<'login' | 'register'>(() =>
     hasAnyUser ? 'login' : 'register'
@@ -18,6 +26,7 @@ export function AuthGate({ hasAnyUser, onEmailAuthenticated }: AuthGateProps) {
   const [showPassword, setShowPassword] = useState(false);
   const [loading, setLoading] = useState(false);
   const [googleLoading, setGoogleLoading] = useState(false);
+  const [githubLoading, setGithubLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [suggestRegister, setSuggestRegister] = useState(false);
 
@@ -26,6 +35,37 @@ export function AuthGate({ hasAnyUser, onEmailAuthenticated }: AuthGateProps) {
       setMode('register');
     }
   }, [hasAnyUser]);
+
+  // Listen for OAuth popup completion messages (GitHub OAuth)
+  useEffect(() => {
+    const handleMessage = (event: MessageEvent) => {
+      const origin = event.origin;
+      const trustedOrigin =
+        origin === window.location.origin ||
+        origin.endsWith('.run.app') ||
+        origin.endsWith('.ai.studio') ||
+        origin.includes('localhost');
+      if (!trustedOrigin) return;
+
+      const data = event.data as
+        | { type?: string; user?: AuthUserInfo; token?: string; error?: string }
+        | undefined;
+      if (!data || typeof data !== 'object') return;
+
+      if (data.type === 'OAUTH_AUTH_SUCCESS' && data.user && data.token) {
+        setGithubLoading(false);
+        setError(null);
+        setSessionToken(data.token);
+        onEmailAuthenticated(data.user, data.token);
+      } else if (data.type === 'OAUTH_AUTH_ERROR') {
+        setGithubLoading(false);
+        setError(data.error || 'Đăng nhập GitHub thất bại.');
+      }
+    };
+
+    window.addEventListener('message', handleMessage);
+    return () => window.removeEventListener('message', handleMessage);
+  }, [onEmailAuthenticated]);
 
   const handleEmailSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -51,10 +91,7 @@ export function AuthGate({ hasAnyUser, onEmailAuthenticated }: AuthGateProps) {
       setSessionToken(res.token);
       onEmailAuthenticated(res.user, res.token);
     } catch (err) {
-      const msg =
-        err instanceof Error
-          ? err.message
-          : 'Không thể kết nối máy chủ đăng nhập. Vui lòng thử lại.';
+      const msg = normalizeAuthError(err);
       setError(msg);
       if (mode === 'login' && msg.includes('chưa có tài khoản')) {
         setSuggestRegister(true);
@@ -86,6 +123,32 @@ export function AuthGate({ hasAnyUser, onEmailAuthenticated }: AuthGateProps) {
       }
     } finally {
       setGoogleLoading(false);
+    }
+  };
+
+  const handleGitHubSignIn = async () => {
+    setError(null);
+    setSuggestRegister(false);
+    setGithubLoading(true);
+    try {
+      const { url } = await api.getGitHubAuthUrl();
+      const popup = window.open(url, 'github_oauth_popup', 'width=600,height=720');
+      if (!popup) {
+        setGithubLoading(false);
+        setError(
+          'Trình duyệt đang chặn cửa sổ bật lên (popup). Hãy cho phép mở popup cho trang này rồi bấm lại.'
+        );
+        return;
+      }
+      const watchClosed = window.setInterval(() => {
+        if (popup.closed) {
+          window.clearInterval(watchClosed);
+          setGithubLoading(false);
+        }
+      }, 600);
+    } catch (err) {
+      setGithubLoading(false);
+      setError(normalizeAuthError(err));
     }
   };
 
@@ -140,7 +203,7 @@ export function AuthGate({ hasAnyUser, onEmailAuthenticated }: AuthGateProps) {
 
         <p className="text-xs text-slate-400 leading-relaxed mb-5">
           {mode === 'register'
-            ? 'Nhập Gmail và đặt 1 mật khẩu riêng (tối thiểu 6 ký tự) để tạo tài khoản ngay — không cần cài đặt Firebase hay bật xác thực 2 bước.'
+            ? 'Nhập Gmail và đặt 1 mật khẩu riêng (tối thiểu 6 ký tự) để tạo tài khoản ngay — hoặc đăng nhập nhanh bằng GitHub / Google bên dưới.'
             : 'Nhập Gmail và mật khẩu bảng điều khiển bạn đã tạo trước đó.'}
         </p>
 
@@ -251,32 +314,46 @@ export function AuthGate({ hasAnyUser, onEmailAuthenticated }: AuthGateProps) {
           <div className="flex-1 h-px bg-white/[0.08]" />
         </div>
 
-        <button
-          type="button"
-          disabled={googleLoading}
-          onClick={() => void handleGoogleSignIn()}
-          className="w-full h-10 px-4 rounded-lg bg-white hover:bg-slate-100 disabled:opacity-60 text-slate-900 text-xs font-semibold flex items-center justify-center gap-2 transition-colors"
-        >
-          <svg viewBox="0 0 24 24" className="w-4 h-4 shrink-0" aria-hidden="true">
-            <path
-              fill="#4285F4"
-              d="M23.49 12.27c0-.79-.07-1.54-.2-2.27H12v4.51h6.47a5.53 5.53 0 0 1-2.4 3.63v3.02h3.88c2.27-2.09 3.54-5.17 3.54-8.89z"
-            />
-            <path
-              fill="#34A853"
-              d="M12 24c3.24 0 5.95-1.07 7.94-2.91l-3.88-3.02c-1.07.72-2.45 1.15-4.06 1.15-3.12 0-5.77-2.11-6.72-4.95H1.27v3.12A11.99 11.99 0 0 0 12 24z"
-            />
-            <path
-              fill="#FBBC05"
-              d="M5.28 14.27A7.2 7.2 0 0 1 4.9 12c0-.79.14-1.56.38-2.27V6.61H1.27A11.99 11.99 0 0 0 0 12c0 1.94.46 3.77 1.27 5.39l4.01-3.12z"
-            />
-            <path
-              fill="#EA4335"
-              d="M12 4.78c1.76 0 3.34.61 4.58 1.8l3.44-3.44C17.95 1.19 15.24 0 12 0A11.99 11.99 0 0 0 1.27 6.61l4.01 3.12c.95-2.84 3.6-4.95 6.72-4.95z"
-            />
-          </svg>
-          <span>{googleLoading ? 'Đang mở Google...' : 'Tiếp tục nhanh bằng Google'}</span>
-        </button>
+        <div className="space-y-2.5">
+          <button
+            type="button"
+            disabled={githubLoading}
+            onClick={() => void handleGitHubSignIn()}
+            className="w-full h-10 px-4 rounded-lg bg-[#24292F] hover:bg-[#2F363D] disabled:opacity-60 border border-white/[0.12] text-white text-xs font-semibold flex items-center justify-center gap-2 transition-colors"
+          >
+            <svg viewBox="0 0 24 24" className="w-4 h-4 fill-current shrink-0" aria-hidden="true">
+              <path d="M12 .5C5.65.5.5 5.65.5 12a11.5 11.5 0 0 0 7.86 10.92c.58.11.79-.25.79-.56v-2.16c-3.2.7-3.88-1.36-3.88-1.36-.52-1.33-1.28-1.69-1.28-1.69-1.05-.72.08-.7.08-.7 1.16.08 1.77 1.19 1.77 1.19 1.03 1.77 2.7 1.26 3.36.96.1-.75.4-1.26.73-1.55-2.56-.29-5.25-1.28-5.25-5.7 0-1.26.45-2.29 1.19-3.1-.12-.29-.52-1.47.11-3.06 0 0 .97-.31 3.18 1.18a11.06 11.06 0 0 1 5.79 0c2.21-1.49 3.18-1.18 3.18-1.18.63 1.59.23 2.77.11 3.06.74.81 1.19 1.84 1.19 3.1 0 4.43-2.69 5.4-5.26 5.69.41.36.78 1.07.78 2.15v3.19c0 .31.21.68.8.56A11.5 11.5 0 0 0 23.5 12C23.5 5.65 18.35.5 12 .5Z" />
+            </svg>
+            <span>{githubLoading ? 'Đang mở GitHub...' : 'Tiếp tục bằng GitHub'}</span>
+          </button>
+
+          <button
+            type="button"
+            disabled={googleLoading}
+            onClick={() => void handleGoogleSignIn()}
+            className="w-full h-10 px-4 rounded-lg bg-white hover:bg-slate-100 disabled:opacity-60 text-slate-900 text-xs font-semibold flex items-center justify-center gap-2 transition-colors"
+          >
+            <svg viewBox="0 0 24 24" className="w-4 h-4 shrink-0" aria-hidden="true">
+              <path
+                fill="#4285F4"
+                d="M23.49 12.27c0-.79-.07-1.54-.2-2.27H12v4.51h6.47a5.53 5.53 0 0 1-2.4 3.63v3.02h3.88c2.27-2.09 3.54-5.17 3.54-8.89z"
+              />
+              <path
+                fill="#34A853"
+                d="M12 24c3.24 0 5.95-1.07 7.94-2.91l-3.88-3.02c-1.07.72-2.45 1.15-4.06 1.15-3.12 0-5.77-2.11-6.72-4.95H1.27v3.12A11.99 11.99 0 0 0 12 24z"
+              />
+              <path
+                fill="#FBBC05"
+                d="M5.28 14.27A7.2 7.2 0 0 1 4.9 12c0-.79.14-1.56.38-2.27V6.61H1.27A11.99 11.99 0 0 0 0 12c0 1.94.46 3.77 1.27 5.39l4.01-3.12z"
+              />
+              <path
+                fill="#EA4335"
+                d="M12 4.78c1.76 0 3.34.61 4.58 1.8l3.44-3.44C17.95 1.19 15.24 0 12 0A11.99 11.99 0 0 0 1.27 6.61l4.01 3.12c.95-2.84 3.6-4.95 6.72-4.95z"
+              />
+            </svg>
+            <span>{googleLoading ? 'Đang mở Google...' : 'Tiếp tục nhanh bằng Google'}</span>
+          </button>
+        </div>
 
         <div className="mt-5 pt-4 border-t border-white/[0.06] flex items-start gap-2.5 text-[11px] text-slate-500 leading-relaxed">
           <ShieldCheck className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
